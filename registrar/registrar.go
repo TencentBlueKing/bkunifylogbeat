@@ -82,6 +82,7 @@ type Registrar struct {
 
 	stateGrace            time.Duration
 	now                   func() time.Time
+	protectedCheckerMu    sync.RWMutex
 	protectedStateChecker func() map[string]struct{}
 }
 
@@ -233,7 +234,9 @@ func (r *Registrar) Stop() {
 
 // SetProtectedStateChecker 注册受保护文件身份集合回调，防止可靠模式下仍在任务匹配或延迟重载中的状态被 gcStates 误清理。
 func (r *Registrar) SetProtectedStateChecker(fn func() map[string]struct{}) {
+	r.protectedCheckerMu.Lock()
 	r.protectedStateChecker = fn
+	r.protectedCheckerMu.Unlock()
 }
 
 func (r *Registrar) run() {
@@ -484,14 +487,20 @@ func (r *Registrar) gcStates() {
 		return
 	}
 
+	r.protectedCheckerMu.RLock()
+	checker := r.protectedStateChecker
+	r.protectedCheckerMu.RUnlock()
+
 	var protected map[string]struct{}
-	if r.protectedStateChecker != nil {
-		protected = r.protectedStateChecker()
+	if checker != nil {
+		protected = checker()
 	}
 
 	now := r.currentTime()
+	protectedStates := make(map[string]file.State)
 	for _, state := range states {
 		if _, isProtected := protected[state.ID()]; isProtected {
+			protectedStates[state.ID()] = state
 			continue
 		}
 		if state.TTL == stateNotManage {
@@ -505,15 +514,25 @@ func (r *Registrar) gcStates() {
 		}
 	}
 
-	// 直接清理已过期的文件
+	// 直接清理已过期的文件，同时避免 Cleanup 因 TTL 或 GraceUntil 到期误删受保护状态。
 	beforeCount := r.states.Count()
 	cleanedStates, pendingClean := r.states.Cleanup()
+	for _, protectedState := range protectedStates {
+		prev := r.states.FindPrevious(file.State{Id: protectedState.ID()})
+		if prev.IsEmpty() {
+			r.states.Update(protectedState)
+			cleanedStates--
+		}
+	}
 
 	logp.L.Infof("Registrar states cleaned up. Before: %d, After: %d, Pending: %d",
 		beforeCount, beforeCount-cleanedStates, pendingClean)
 
 	// 比对gc前后的key，然后进行删除
 	for _, state := range states {
+		if _, isProtected := protectedStates[state.ID()]; isProtected {
+			continue
+		}
 		newState := r.states.FindPrevious(file.State{Id: state.ID()})
 		if newState.IsEmpty() {
 			// 在新状态列表中不存在，则删除
@@ -521,7 +540,7 @@ func (r *Registrar) gcStates() {
 		}
 	}
 
-	r.gcRequired = false
+	r.gcRequired = len(protectedStates) > 0
 }
 
 // addStateIDCache 将状态ID写入缓存

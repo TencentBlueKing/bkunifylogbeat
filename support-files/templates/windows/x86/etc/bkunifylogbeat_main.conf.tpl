@@ -27,15 +27,37 @@ output.bkpipe_multi:
 {%- if extra_vars is defined and extra_vars.gse_dialtimeout is defined %}
   dialtimeout: "{{ extra_vars.gse_dialtimeout }}"
 {%- endif %}
-{%- if extra_vars is defined and extra_vars.gse_reliable_mode is defined and extra_vars.gse_reliable_mode %}
+{%- if extra_vars is defined and (
+  (extra_vars.gse_bytes_per_sec is defined and extra_vars.gse_bytes_per_sec is not none) or
+  (extra_vars.gse_recovery_bytes_per_sec is defined and extra_vars.gse_recovery_bytes_per_sec is not none) or
+  (extra_vars.gse_burst_bytes is defined and extra_vars.gse_burst_bytes is not none) or
+  (extra_vars.gse_qps is defined and extra_vars.gse_qps is not none) or
+  (extra_vars.gse_recovery_exit_idle_window is defined and extra_vars.gse_recovery_exit_idle_window is not none) or
+  (extra_vars.gse_recovery_backlog_threshold_bytes is defined and extra_vars.gse_recovery_backlog_threshold_bytes is not none) or
+  (extra_vars.gse_recovery_max_duration is defined and extra_vars.gse_recovery_max_duration is not none)
+) %}
   rate_limit:
-    bytes_per_sec: {{ extra_vars.gse_bytes_per_sec | default(0, true) }}
-    recovery_bytes_per_sec: {{ extra_vars.gse_recovery_bytes_per_sec | default(2097152, true) }}
-    burst_bytes: {{ extra_vars.gse_burst_bytes | default(2097152, true) }}
-    qps: {{ extra_vars.gse_qps | default(0, true) }}
-    recovery_exit_idle_window: "{{ extra_vars.gse_recovery_exit_idle_window | default('30s', true) }}"
-    recovery_backlog_threshold_bytes: {{ extra_vars.gse_recovery_backlog_threshold_bytes | default(10485760, true) }}
-    recovery_max_duration: "{{ extra_vars.gse_recovery_max_duration | default('10m', true) }}"
+{%- if extra_vars.gse_bytes_per_sec is defined and extra_vars.gse_bytes_per_sec is not none %}
+    bytes_per_sec: {{ extra_vars.gse_bytes_per_sec }}
+{%- endif %}
+{%- if extra_vars.gse_recovery_bytes_per_sec is defined and extra_vars.gse_recovery_bytes_per_sec is not none %}
+    recovery_bytes_per_sec: {{ extra_vars.gse_recovery_bytes_per_sec }}
+{%- endif %}
+{%- if extra_vars.gse_burst_bytes is defined and extra_vars.gse_burst_bytes is not none %}
+    burst_bytes: {{ extra_vars.gse_burst_bytes }}
+{%- endif %}
+{%- if extra_vars.gse_qps is defined and extra_vars.gse_qps is not none %}
+    qps: {{ extra_vars.gse_qps }}
+{%- endif %}
+{%- if extra_vars.gse_recovery_exit_idle_window is defined and extra_vars.gse_recovery_exit_idle_window is not none %}
+    recovery_exit_idle_window: "{{ extra_vars.gse_recovery_exit_idle_window }}"
+{%- endif %}
+{%- if extra_vars.gse_recovery_backlog_threshold_bytes is defined and extra_vars.gse_recovery_backlog_threshold_bytes is not none %}
+    recovery_backlog_threshold_bytes: {{ extra_vars.gse_recovery_backlog_threshold_bytes }}
+{%- endif %}
+{%- if extra_vars.gse_recovery_max_duration is defined and extra_vars.gse_recovery_max_duration is not none %}
+    recovery_max_duration: "{{ extra_vars.gse_recovery_max_duration }}"
+{%- endif %}
 {%- endif %}
 
 path.logs: {{ plugin_path.log_path }}

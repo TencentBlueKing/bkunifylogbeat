@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/beat"
+	bkcommon "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/common"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/gse"
 	outputgse "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/output/gse"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/storage"
@@ -190,33 +191,69 @@ func TestReliableBacklogChecker(t *testing.T) {
 
 	// Registrar == nil -> unknown
 	Registrar = nil
-	checker := NewBacklogChecker(100, nil, func() (int64, bool) { return 0, true })
+	checker := NewBacklogChecker(100, nil, nil, func() (int64, bool) { return 0, true })
 	hasBacklog, known := checker()
 	assert.False(t, known)
 	assert.False(t, hasBacklog)
 
-	// Queue metric unknown -> unknown
-	checker = NewBacklogChecker(100, func() []file.State { return nil }, nil)
+	// Active files not ready -> unknown
+	checker = NewBacklogChecker(100, func() ([]string, bool) { return nil, false }, func() []file.State { return nil }, func() (int64, bool) { return 0, true })
 	hasBacklog, known = checker()
 	assert.False(t, known)
 	assert.False(t, hasBacklog)
 
-	// Disk unread > threshold -> backlog true, known true
-	states := []file.State{{Source: logPath, Offset: 100, Finished: false}}
-	checker = NewBacklogChecker(100, func() []file.State { return states }, func() (int64, bool) { return 0, true })
+	// Queue metric unknown -> unknown
+	checker = NewBacklogChecker(100, nil, func() []file.State { return nil }, nil)
+	hasBacklog, known = checker()
+	assert.False(t, known)
+	assert.False(t, hasBacklog)
+
+	// Cold-start ResetStates marks historical states Finished=true; matched disk backlog must still be detected (P1-04).
+	states := []file.State{{Source: logPath, Offset: 100, Finished: true}}
+	checker = NewBacklogChecker(
+		100,
+		func() ([]string, bool) { return []string{logPath}, true },
+		func() []file.State { return states },
+		func() (int64, bool) { return 1, true },
+	)
 	hasBacklog, known = checker()
 	assert.True(t, known)
 	assert.True(t, hasBacklog)
 
+	// Verify cold-start AdaptiveFlowLimiter activates immediately with Finished=true state (T06/T18).
+	lim := bkcommon.NewAdaptiveFlowLimiter(bkcommon.RateLimitConfig{
+		RecoveryBytesPerSec:           1024,
+		BurstBytes:                    1024,
+		RecoveryExitIdleWindow:        30 * time.Second,
+		RecoveryBacklogThresholdBytes: 100,
+		RecoveryMaxDuration:           10 * time.Minute,
+	})
+	lim.SetBacklogChecker(checker)
+	lim.MaybeActivateColdStart()
+	assert.True(t, lim.IsRecoveryActive(), "cold-start recovery throttling must activate when disk unread > threshold despite ResetStates Finished=true")
+
+	// Non-ErrNotExist stat error (ENOTDIR) -> conservative unknown
+	notDirFile := filepath.Join(dir, "regular-file")
+	require.NoError(t, os.WriteFile(notDirFile, []byte("x"), 0o600))
+	checker = NewBacklogChecker(
+		100,
+		func() ([]string, bool) { return []string{filepath.Join(notDirFile, "child.log")}, true },
+		func() []file.State { return states },
+		func() (int64, bool) { return 0, true },
+	)
+	hasBacklog, known = checker()
+	assert.False(t, known)
+	assert.False(t, hasBacklog)
+
 	// Disk unread <= threshold but queue active > 64 -> backlog true
 	states[0].Offset = 480
-	checker = NewBacklogChecker(100, func() []file.State { return states }, func() (int64, bool) { return 65, true })
+	checker = NewBacklogChecker(100, nil, func() []file.State { return states }, func() (int64, bool) { return 65, true })
 	hasBacklog, known = checker()
 	assert.True(t, known)
 	assert.True(t, hasBacklog)
 
 	// Both low -> backlog false, known true
-	checker = NewBacklogChecker(100, func() []file.State { return states }, func() (int64, bool) { return 10, true })
+	checker = NewBacklogChecker(100, nil, func() []file.State { return states }, func() (int64, bool) { return 10, true })
 	hasBacklog, known = checker()
 	assert.True(t, known)
 	assert.False(t, hasBacklog)
@@ -869,7 +906,7 @@ bkunifylogbeat:
 		}
 	})
 
-	// Phase 1: Child 1 persists baseline 1..10
+	// Phase 1: Child 1 persists non-zero baseline 1..10 (wait past 1s LocalStorage flush interval).
 	cmd1 := startChild()
 	t.Cleanup(func() {
 		if cmd1.Process != nil {
@@ -887,25 +924,44 @@ bkunifylogbeat:
 		}
 		return true
 	}, 10*time.Second, 50*time.Millisecond)
-	// Allow registry.flush (100ms) to commit seq 1..10 to BoltDB
-	time.Sleep(350 * time.Millisecond)
+	// Allow registry.flush (100ms) + LocalStorage flushTicker (1s) to commit non-zero baseline to BoltDB.
+	time.Sleep(1300 * time.Millisecond)
 
-	// Break mock GSE connection, append seq 11..40, then SIGKILL child 1!
+	readTrackedBoltOffset := func() int64 {
+		require.NoError(t, storage.Init(filepath.Join(dataDir, "bkunifylogbeat.bkpipe.db"), nil))
+		defer func() { _ = storage.CloseWithError() }()
+		stateMap, err := storage.List("state:")
+		require.NoError(t, err)
+		for _, rawVal := range stateMap {
+			var st file.State
+			require.NoError(t, json.Unmarshal([]byte(rawVal), &st))
+			if st.Source == trackedLog {
+				return st.Offset
+			}
+		}
+		return -1
+	}
+
+	// Break mock GSE connection, append 100 lines (11..110 > queue.mem.events=32) to build real backpressure, then SIGKILL child 1!
 	allowConn.Store(false)
 	allowConf.Store(false)
 	stopServer()
 
 	fTracked, err = os.OpenFile(trackedLog, os.O_WRONLY|os.O_APPEND, 0o600)
 	require.NoError(t, err)
-	for i := 11; i <= 40; i++ {
+	for i := 11; i <= 110; i++ {
 		_, err := fmt.Fprintf(fTracked, "t21-seq-%04d\n", i)
 		require.NoError(t, err)
 	}
 	require.NoError(t, fTracked.Close())
 
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(350 * time.Millisecond)
 	require.NoError(t, cmd1.Process.Signal(syscall.SIGKILL))
 	_, _ = cmd1.Process.Wait()
+
+	offsetAfterKill1 := readTrackedBoltOffset()
+	t.Logf("T21 kill #1 persisted offset = %d", offsetAfterKill1)
+	assert.Greater(t, offsetAfterKill1, int64(0), "kill #1 must follow a non-zero persisted BoltDB offset")
 
 	// Order A: Recover Agent FIRST, then restart collector (must take over PID lock & reopen BoltDB cleanly)
 	allowConn.Store(true)
@@ -923,36 +979,41 @@ bkunifylogbeat:
 	require.Eventually(t, func() bool {
 		seqMu.Lock()
 		defer seqMu.Unlock()
-		for i := 1; i <= 40; i++ {
+		for i := 1; i <= 110; i++ {
 			if seqCounts[i] == 0 {
 				return false
 			}
 		}
 		return true
-	}, 10*time.Second, 50*time.Millisecond)
-	time.Sleep(350 * time.Millisecond)
+	}, 15*time.Second, 50*time.Millisecond)
+	// Wait past 1s LocalStorage flush interval so BoltDB commits seq 1..110 before second kill.
+	time.Sleep(1300 * time.Millisecond)
 
-	// Order B: Disconnect GSE -> append seq 41..70 + create new untracked rotated file -> SIGKILL child 2
-	// -> restart child 3 BEFORE GSE comes back -> then start GSE!
+	// Order B: Disconnect GSE -> append 100 lines (111..210) -> SIGKILL child 2
+	// -> verify persisted offset -> create untracked rotated file AFTER cmd2 exited -> restart child 3 BEFORE GSE -> start GSE!
 	allowConn.Store(false)
 	allowConf.Store(false)
 	stopServer()
 
 	fTracked, err = os.OpenFile(trackedLog, os.O_WRONLY|os.O_APPEND, 0o600)
 	require.NoError(t, err)
-	for i := 41; i <= 70; i++ {
+	for i := 111; i <= 210; i++ {
 		_, err := fmt.Fprintf(fTracked, "t21-seq-%04d\n", i)
 		require.NoError(t, err)
 	}
 	require.NoError(t, fTracked.Close())
 
-	// Create brand-new untracked rotated file during outage before kill -9 (tail_files: true boundary check, T07/T21).
-	rotLog := filepath.Join(rotDir, "rotated-001.log")
-	require.NoError(t, os.WriteFile(rotLog, []byte("rot-line-before-restart\n"), 0o600))
-
-	time.Sleep(250 * time.Millisecond)
+	time.Sleep(350 * time.Millisecond)
 	require.NoError(t, cmd2.Process.Signal(syscall.SIGKILL))
 	_, _ = cmd2.Process.Wait()
+
+	offsetAfterKill2 := readTrackedBoltOffset()
+	t.Logf("T21 kill #2 persisted offset = %d", offsetAfterKill2)
+	assert.Greater(t, offsetAfterKill2, offsetAfterKill1, "kill #2 must follow a higher non-zero persisted offset")
+
+	// Create brand-new untracked rotated file AFTER old process exited (tail_files: true boundary check, T07/T21).
+	rotLog := filepath.Join(rotDir, "rotated-001.log")
+	require.NoError(t, os.WriteFile(rotLog, []byte("rot-line-before-restart\n"), 0o600))
 
 	cmd3 := startChild()
 	t.Cleanup(func() {
@@ -970,7 +1031,7 @@ bkunifylogbeat:
 	require.Eventually(t, func() bool {
 		seqMu.Lock()
 		defer seqMu.Unlock()
-		for i := 1; i <= 70; i++ {
+		for i := 1; i <= 210; i++ {
 			if seqCounts[i] == 0 {
 				return false
 			}
@@ -1003,7 +1064,7 @@ bkunifylogbeat:
 	seqMu.Lock()
 	var missing []int
 	totalDup := 0
-	for i := 1; i <= 70; i++ {
+	for i := 1; i <= 210; i++ {
 		c := seqCounts[i]
 		if c == 0 {
 			missing = append(missing, i)
@@ -1038,9 +1099,134 @@ bkunifylogbeat:
 			rotPersisted = st.Offset
 		}
 	}
-	t.Logf("T21/T07 verified: tracked_persisted_offset=%d, rotated_untracked_tail_offset=%d, duplicate_lines=%d", trackedPersisted, rotPersisted, totalDup)
-	assert.Greater(t, trackedPersisted, int64(0))
+	t.Logf("T21/T07 verified: kill1_offset=%d, kill2_offset=%d, tracked_persisted_offset=%d, rotated_untracked_tail_offset=%d, duplicate_lines=%d",
+		offsetAfterKill1, offsetAfterKill2, trackedPersisted, rotPersisted, totalDup)
+	assert.Greater(t, trackedPersisted, offsetAfterKill2)
 	assert.Greater(t, rotPersisted, int64(0))
+}
+
+// TestReliableReloadInvalidRegexPreservesOldTask covers P1-02:
+// an invalid exclude_lines regex must be rejected BEFORE stopping the existing task,
+// keeping the active task collecting logs, and applying cleanly once repaired.
+func TestReliableReloadInvalidRegexPreservesOldTask(t *testing.T) {
+	restoreReliable := outputgse.SetActiveReliableForTest(true)
+	defer restoreReliable()
+
+	confDir := t.TempDir()
+	logDir := t.TempDir()
+	logA := filepath.Join(logDir, "regex.log")
+	require.NoError(t, os.WriteFile(logA, []byte("initial-line\n"), 0o600))
+
+	confA := filepath.Join(confDir, "a.conf")
+	require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
+  - dataid: 6001
+    paths:
+      - %s
+    tail_files: false
+    scan_frequency: 50ms
+`, logA)), 0o600))
+
+	mainCfg := cfg.Config{
+		FileIdentifier: "inode",
+		SecConfigs: []cfg.SecConfigItem{
+			{Path: confDir, Pattern: "*.conf"},
+		},
+	}
+
+	beatDone := make(chan struct{})
+	defer close(beatDone)
+	mgr, err := NewManager(mainCfg, beatDone)
+	require.NoError(t, err)
+	require.NoError(t, mgr.Start())
+	defer mgr.Stop()
+
+	require.Len(t, mgr.tasks, 1)
+	var origTask *task.Task
+	for _, tk := range mgr.tasks {
+		origTask = tk
+	}
+
+	// Update config with valid YAML but invalid regexp exclude_lines: ['[']
+	require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
+  - dataid: 6001
+    paths:
+      - %s
+    tail_files: false
+    scan_frequency: 50ms
+    exclude_lines: ['[']
+`, logA)), 0o600))
+
+	res := mgr.ReloadWithSource(mainCfg, "sigusr1")
+	assert.Equal(t, ReloadRejected, res.Status)
+	assert.Contains(t, res.Reason, "error parsing")
+	require.Len(t, mgr.tasks, 1, "old task must remain running after regex precheck failure")
+	assert.Same(t, origTask, mgr.tasks[origTask.Config.ID])
+
+	// Also cover startTask failure during apply: inject failing startTaskFunc and ensure ReloadRejected (never ReloadApplied).
+	mgr.startTaskFunc = func(*cfg.TaskConfig, []file.State) error {
+		return fmt.Errorf("injected start failure")
+	}
+	require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
+  - dataid: 6002
+    paths:
+      - %s
+    tail_files: false
+    scan_frequency: 50ms
+`, logA)), 0o600))
+	res = mgr.ReloadWithSource(mainCfg, "sigusr1")
+	assert.Equal(t, ReloadRejected, res.Status)
+	assert.Contains(t, res.Reason, "injected start failure")
+
+	// Repair startTaskFunc and apply clean config -> single new task runs.
+	mgr.startTaskFunc = nil
+	res = mgr.ApplyPendingReload()
+	assert.Equal(t, ReloadApplied, res.Status)
+	require.Len(t, mgr.tasks, 1)
+	for _, tk := range mgr.tasks {
+		assert.Equal(t, 6002, tk.Config.DataID)
+	}
+}
+
+// TestReliableRateLimitConfigAndTemplateSemantics covers P2-03:
+// verifies V5 §4.1.2 normalization (reliable_mode alone does not rate limit; explicit 0 is preserved;
+// positive rate with omitted burst_bytes auto-derives burst_bytes) and checks all 6 platform templates.
+func TestReliableRateLimitConfigAndTemplateSemantics(t *testing.T) {
+	// 1. Standalone reliable_mode (no rate_limit values) -> zero throttling.
+	cfgStandalone, err := bkcommon.ValidateAndNormalizeRateLimit(0, bkcommon.RateLimitConfig{})
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), cfgStandalone.BytesPerSec)
+	assert.Equal(t, int64(0), cfgStandalone.RecoveryBytesPerSec)
+	assert.False(t, cfgStandalone.Enabled())
+
+	// 2. Explicit recovery_bytes_per_sec: 0 stays 0.
+	cfgZero, err := bkcommon.ValidateAndNormalizeRateLimit(0, bkcommon.RateLimitConfig{RecoveryBytesPerSec: 0})
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), cfgZero.RecoveryBytesPerSec)
+	assert.False(t, cfgZero.Enabled())
+
+	// 3. Positive recovery_bytes_per_sec with omitted burst_bytes -> auto-derives burst == rate (allows full initial burst without blocking).
+	cfgDerived, err := bkcommon.ValidateAndNormalizeRateLimit(0, bkcommon.RateLimitConfig{RecoveryBytesPerSec: 524288})
+	require.NoError(t, err)
+	assert.Equal(t, int64(524288), cfgDerived.RecoveryBytesPerSec)
+	lim := bkcommon.NewAdaptiveFlowLimiter(cfgDerived)
+	lim.ActivateRecovery()
+	startBurst := time.Now()
+	require.NoError(t, lim.Wait(nil, 524288, nil, nil))
+	assert.Less(t, time.Since(startBurst), 100*time.Millisecond, "omitted burst_bytes should auto-derive full 1s burst from recovery rate")
+
+	// 4. Templates must not clobber explicit 0 via `default(..., true)` and project.yaml must default rate/burst to 0.
+	for _, plat := range []string{"linux/x86_64", "linux/aarch64", "linux/x86", "windows/x86_64", "windows/x86", "aix/powerpc"} {
+		tplBytes, err := os.ReadFile(filepath.Join("..", "support-files", "templates", plat, "etc", "bkunifylogbeat_main.conf.tpl"))
+		require.NoError(t, err)
+		tplStr := string(tplBytes)
+		assert.NotContains(t, tplStr, "default(2097152, true)", "template %s must preserve explicit 0", plat)
+		assert.Contains(t, tplStr, "extra_vars.gse_recovery_bytes_per_sec is not none", "template %s must guard optional fields cleanly", plat)
+
+		projBytes, err := os.ReadFile(filepath.Join("..", "support-files", "templates", plat, "project.yaml"))
+		require.NoError(t, err)
+		projStr := string(projBytes)
+		assert.NotContains(t, projStr, "default: 2097152", "project.yaml %s must keep V5 default 0", plat)
+	}
 }
 
 type noopProcessor struct{}

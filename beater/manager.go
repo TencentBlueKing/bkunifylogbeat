@@ -110,6 +110,7 @@ type Manager struct {
 	isReliableMode   func() bool
 	isOutputBlocked  func() bool
 	reloadBudget     time.Duration
+	started          atomic.Bool
 	stopped          atomic.Bool
 	lastReloadResult ReloadResult
 }
@@ -197,6 +198,7 @@ func (m *Manager) Start() error {
 		taskStarted.Add(1)
 	}
 
+	m.started.Store(true)
 	return nil
 }
 

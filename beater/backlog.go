@@ -9,6 +9,7 @@ package beater
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 
 	bkcommon "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/common"
@@ -19,9 +20,13 @@ import (
 const defaultActiveQueueBacklogThreshold int64 = 64
 
 // NewBacklogChecker creates a recovery-exit BacklogChecker that measures both
-// unread disk bytes across active files and in-flight libbeat memqueue events.
+// unread disk bytes across active task files (matching persistent offsets
+// regardless of ResetStates Finished=true on cold start) and in-flight libbeat
+// memqueue events. When file discovery or queue metrics are not ready or stat
+// fails unexpectedly, it returns (false, false) so callers stay conservatively throttled.
 func NewBacklogChecker(
 	thresholdBytes int64,
+	getActiveFiles func() ([]string, bool),
 	getStates func() []file.State,
 	getQueueActive func() (int64, bool),
 ) bkcommon.BacklogChecker {
@@ -56,19 +61,70 @@ func NewBacklogChecker(
 		}
 
 		var totalUnread int64
-		for _, st := range states {
-			if st.Finished || st.Source == "" {
-				continue
+		if getActiveFiles != nil {
+			activeFiles, ready := getActiveFiles()
+			if !ready {
+				return false, false
 			}
-			info, err := os.Stat(st.Source)
-			if err != nil {
-				if os.IsNotExist(err) {
+
+			stateByID := make(map[string]file.State, len(states))
+			stateByPath := make(map[string]file.State, len(states))
+			for _, st := range states {
+				if id := st.ID(); id != "" {
+					stateByID[id] = st
+				}
+				if st.Source != "" {
+					stateByPath[filepath.Clean(st.Source)] = st
+				}
+			}
+
+			seenInodes := make(map[string]struct{}, len(activeFiles))
+			for _, path := range activeFiles {
+				info, err := os.Stat(path)
+				if err != nil {
+					if os.IsNotExist(err) {
+						continue
+					}
+					return false, false
+				}
+				if info.IsDir() {
 					continue
 				}
-				continue
+				diskState := file.NewState(info, path, "log", nil, "inode")
+				fileID := diskState.ID()
+				if fileID != "" {
+					if _, dup := seenInodes[fileID]; dup {
+						continue
+					}
+					seenInodes[fileID] = struct{}{}
+				}
+
+				st, ok := stateByID[fileID]
+				if !ok {
+					st, ok = stateByPath[filepath.Clean(path)]
+				}
+				if !ok {
+					continue
+				}
+				if unread := info.Size() - st.Offset; unread > 0 {
+					totalUnread += unread
+				}
 			}
-			if unread := info.Size() - st.Offset; unread > 0 {
-				totalUnread += unread
+		} else {
+			for _, st := range states {
+				if st.Source == "" {
+					continue
+				}
+				info, err := os.Stat(st.Source)
+				if err != nil {
+					if os.IsNotExist(err) {
+						continue
+					}
+					return false, false
+				}
+				if unread := info.Size() - st.Offset; unread > 0 {
+					totalUnread += unread
+				}
 			}
 		}
 

@@ -179,6 +179,10 @@ func (bt *LogBeat) Run() error {
 	if err != nil {
 		return err
 	}
+	if bt.manager != nil && !bt.manager.testMode() && gse.IsReliableMode() {
+		// 先于 Registrar.Start 注册保护回调，避免首轮 gcStates 无保护视图。
+		Registrar.SetProtectedStateChecker(bt.manager.ProtectedStateIDs)
+	}
 	err = Registrar.Start()
 	if err != nil {
 		return fmt.Errorf("could not start registrar: %v", err)
@@ -196,8 +200,12 @@ func (bt *LogBeat) Run() error {
 	previewInputDone := bt.manager.PreviewInputDone()
 	reliableActive := previewDone == nil && gse.IsReliableMode()
 	if reliableActive {
-		Registrar.SetProtectedStateChecker(bt.manager.ProtectedStateIDs)
-		gse.RegisterBacklogChecker(NewBacklogChecker(gse.RecoveryBacklogThresholdBytes(), nil, nil))
+		gse.RegisterBacklogChecker(NewBacklogChecker(
+			gse.RecoveryBacklogThresholdBytes(),
+			bt.manager.ActiveMatchedFiles,
+			nil,
+			nil,
+		))
 		gse.SetOnUnblocked(bt.manager.TriggerPendingReload)
 		defer gse.RegisterBacklogChecker(nil)
 		defer gse.SetOnUnblocked(nil)

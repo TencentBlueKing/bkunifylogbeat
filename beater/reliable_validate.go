@@ -13,11 +13,47 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	commonfile "github.com/elastic/beats/libbeat/common/file"
+	"github.com/elastic/beats/libbeat/common/match"
+	"github.com/elastic/beats/libbeat/reader/multiline"
 
 	cfg "github.com/TencentBlueKing/bkunifylogbeat/config"
 )
+
+type logRuntimePrecheck struct {
+	Paths         []string          `config:"paths"`
+	ExcludeLines  []match.Matcher   `config:"exclude_lines"`
+	IncludeLines  []match.Matcher   `config:"include_lines"`
+	ExcludeFiles  []match.Matcher   `config:"exclude_files"`
+	Multiline     *multiline.Config `config:"multiline"`
+	CleanInactive time.Duration     `config:"clean_inactive"`
+	IgnoreOlder   time.Duration     `config:"ignore_older"`
+	ScanFrequency time.Duration     `config:"scan_frequency" validate:"min=0,nonzero"`
+}
+
+func prevalidateTaskRuntimeConfig(tc *cfg.TaskConfig) error {
+	if tc == nil || tc.RawConfig == nil {
+		return nil
+	}
+	if tc.Type != "" && tc.Type != "log" {
+		return nil
+	}
+	pre := logRuntimePrecheck{
+		ScanFrequency: 10 * time.Second,
+	}
+	if err := tc.RawConfig.Unpack(&pre); err != nil {
+		return fmt.Errorf("invalid input config for task %s: %w", tc.ID, err)
+	}
+	if len(pre.Paths) == 0 {
+		return fmt.Errorf("invalid input config for task %s: no paths defined", tc.ID)
+	}
+	if pre.CleanInactive != 0 && pre.IgnoreOlder == 0 {
+		return fmt.Errorf("invalid input config for task %s: ignore_older must be enabled when clean_inactive is used", tc.ID)
+	}
+	return nil
+}
 
 func validateReliableTasks(mainCfg cfg.Config, tasks map[string]*cfg.TaskConfig) error {
 	if mainCfg.FileIdentifier != "inode" {
@@ -40,6 +76,9 @@ func validateReliableTasks(mainCfg cfg.Config, tasks map[string]*cfg.TaskConfig)
 		}
 		if tc.Output.Name() != "" {
 			return fmt.Errorf("reliable mode forbids custom task output %q on task %s", tc.Output.Name(), taskID)
+		}
+		if err := prevalidateTaskRuntimeConfig(tc); err != nil {
+			return err
 		}
 		if prevID, dup := seenInputs[tc.InputID]; dup {
 			return fmt.Errorf("reliable mode forbids shared inputID %s between tasks %s and %s", tc.InputID, prevID, taskID)

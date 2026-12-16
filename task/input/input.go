@@ -305,10 +305,10 @@ func (in *Input) Run() {
 			}
 
 			// 处理速率限制，可在一定层度上限制CPU的使用率
-			if utils.IsEnableRateLimiter && utils.GlobalCpuLimiter != nil {
-				checkInterval := utils.GlobalCpuLimiter.GetCheckInterval()
+			if cpuLimiter, enabled := utils.GetResourceLimiter(); enabled && cpuLimiter != nil {
+				checkInterval := cpuLimiter.GetCheckInterval()
 				for {
-					if utils.GlobalCpuLimiter.Allow() {
+					if cpuLimiter.Allow() {
 						break
 					} else {
 						time.Sleep(checkInterval)

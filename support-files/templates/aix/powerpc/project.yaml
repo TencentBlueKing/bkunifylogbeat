@@ -60,13 +60,13 @@ config_templates:
               type: number
               default: 0
             gse_recovery_bytes_per_sec:
-              title: "GseRecoveryBytesPerSec(恢复与带积压冷启动临时限速 bytes/s)"
+              title: "GseRecoveryBytesPerSec(恢复与带积压冷启动临时限速 bytes/s，0 表示不限速)"
               type: number
-              default: 2097152
+              default: 0
             gse_burst_bytes:
-              title: "GseBurstBytes(限速突发桶容量 bytes)"
+              title: "GseBurstBytes(限速突发桶容量 bytes，0 表示按生效速率自动推导)"
               type: number
-              default: 2097152
+              default: 0
             gse_qps:
               title: "GseQPS(每秒最大控制/数据包数，0 表示不限制)"
               type: number

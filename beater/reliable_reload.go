@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/logp"
@@ -204,6 +205,47 @@ func (m *Manager) ProtectedStateIDs() map[string]struct{} {
 	return protected
 }
 
+// ActiveMatchedFiles returns all concrete file paths currently matched by active
+// and stopping tasks. It returns (nil, false) until Manager.Start completes or if
+// any task glob fails, forcing cold-start recovery throttling to stay conservative.
+func (m *Manager) ActiveMatchedFiles() ([]string, bool) {
+	if m == nil || !m.started.Load() {
+		return nil, false
+	}
+	m.reloadMu.Lock()
+	configs := make([]*cfg.TaskConfig, 0, len(m.tasks)+len(m.stoppingTasks))
+	for _, t := range m.tasks {
+		if t != nil && t.Config != nil {
+			configs = append(configs, t.Config)
+		}
+	}
+	for _, st := range m.stoppingTasks {
+		if st != nil && st.cfg != nil {
+			configs = append(configs, st.cfg)
+		}
+	}
+	m.reloadMu.Unlock()
+
+	var files []string
+	seen := make(map[string]struct{})
+	for _, tc := range configs {
+		for _, pattern := range tc.Paths {
+			matches, err := filepath.Glob(pattern)
+			if err != nil {
+				return nil, false
+			}
+			for _, match := range matches {
+				clean := filepath.Clean(match)
+				if _, ok := seen[clean]; !ok {
+					seen[clean] = struct{}{}
+					files = append(files, clean)
+				}
+			}
+		}
+	}
+	return files, true
+}
+
 func (m *Manager) applyPendingReloadLocked() ReloadResult {
 	if m.stopped.Load() || m.pendingSnapshot == nil {
 		return ReloadResult{Status: ReloadApplied}
@@ -227,13 +269,9 @@ func (m *Manager) applyPendingReloadLocked() ReloadResult {
 }
 
 func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Time) ReloadResult {
-	utils.SetResourceLimit(snap.config.MaxCpuLimit, snap.config.CpuCheckTimes)
-	if err := m.configureAdaptiveScan(snap.config.AdaptiveScan); err != nil {
-		logp.L.Errorf("configure adaptive scan failed: %v", err)
-	}
-
 	reloadTasks := make(map[string]*cfg.TaskConfig)
 	removeTasks := make(map[string]*task.Task)
+	removedConfigs := make(map[string]*cfg.TaskConfig)
 	addTasks := make(map[string]*cfg.TaskConfig)
 
 	for taskID, taskInst := range m.tasks {
@@ -244,6 +282,9 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 			}
 		}
 		removeTasks[taskID] = taskInst
+		if taskInst != nil && taskInst.Config != nil {
+			removedConfigs[taskID] = taskInst.Config
+		}
 	}
 
 	for taskID, newCfg := range snap.tasks {
@@ -270,6 +311,12 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 			res.Version, snap.source, res.Status, res.Elapsed.Milliseconds(), len(m.stoppingTasks), res.Reason,
 		)
 		return res
+	}
+
+	// 仅在真正应用本代次快照时再切换资源/自适应参数，避免与 deferred 旧任务产生并发竞争（P1-05）。
+	utils.SetResourceLimit(snap.config.MaxCpuLimit, snap.config.CpuCheckTimes)
+	if err := m.configureAdaptiveScan(snap.config.AdaptiveScan); err != nil {
+		logp.L.Errorf("configure adaptive scan failed: %v", err)
 	}
 
 	var currentStopping []*stoppingTask
@@ -345,6 +392,7 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 	}
 
 	deferredByStopping := false
+	var startErrors []string
 	if len(addTasks) > 0 {
 		addIDs := make([]string, 0, len(addTasks))
 		for id := range addTasks {
@@ -361,6 +409,15 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 			}
 			if err := startTaskFn(taskCfg, lastStates); err != nil {
 				logp.L.Errorf("start task fail, taskID=>%s, err=>%v", id, err)
+				startErrors = append(startErrors, fmt.Sprintf("%s: %v", id, err))
+				// 若因旧任务被停而替换失败且未进入 stopping 态，尝试回滚保留原任务继续采集（P1-02）。
+				if oldCfg, hadOld := removedConfigs[id]; hadOld && !m.blockedByStoppingLocked(oldCfg) {
+					if rbErr := startTaskFn(oldCfg, lastStates); rbErr != nil {
+						logp.L.Errorf("rollback old task fail, taskID=>%s, err=>%v", id, rbErr)
+					} else {
+						logp.L.Warnf("[Reload] version=%d rolled back task %s after new config start failure", snap.version, id)
+					}
+				}
 			}
 			taskReload.Add(1)
 		}
@@ -372,6 +429,23 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 				logp.L.Errorf("reload task fail, taskID=>%s, err=>%v", taskID, err)
 			}
 		}
+	}
+
+	if len(startErrors) > 0 {
+		managerReloadRejectedTotal.Add(1)
+		m.pendingSnapshot = snap
+		managerReloadDeferred.Set(1)
+		res := ReloadResult{
+			Version: snap.version,
+			Status:  ReloadRejected,
+			Elapsed: time.Since(startAt),
+			Reason:  strings.Join(startErrors, "; "),
+		}
+		logp.L.Errorf(
+			"[Reload] version=%d source=%s status=%s elapsed_ms=%d reason=%s",
+			res.Version, snap.source, res.Status, res.Elapsed.Milliseconds(), res.Reason,
+		)
+		return res
 	}
 
 	if len(m.stoppingTasks) > 0 || deferredByStopping {

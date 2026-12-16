@@ -86,3 +86,86 @@ func TestRegistrarStopDrainsChannelAndMetadataPreservesOffset(t *testing.T) {
 		t.Fatalf("metadata update altered Offset: got Offset=%d Finished=%v, want 100/true", got.Offset, got.Finished)
 	}
 }
+
+// TestRegistrarGCStatesPreservesProtectedExpiredTTLAndGraceUntil covers P1-03:
+// even when a protected state has Finished=true with expired TTL or expired GraceUntil,
+// gcStates must preserve it in both memory and BoltDB until protection is released.
+func TestRegistrarGCStatesPreservesProtectedExpiredTTLAndGraceUntil(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "registrar_gc.db")
+	if err := bkStorage.Init(dbPath, nil); err != nil {
+		t.Fatalf("bkStorage.Init failed: %v", err)
+	}
+	t.Cleanup(bkStorage.Close)
+
+	r, err := New(cfg.Registry{
+		FlushTimeout: time.Hour,
+		GcFrequency:  time.Minute,
+		StateGrace:   time.Second,
+	}, "inode")
+	if err != nil {
+		t.Fatalf("New registrar failed: %v", err)
+	}
+
+	now := time.Now()
+	expiredGrace := now.Add(-10 * time.Second)
+	r.now = func() time.Time { return now }
+
+	osState := beatfile.StateOS{Inode: 2026, Device: 1}
+	st := file.State{
+		Source:         "/var/log/protected.log",
+		Offset:         123,
+		Finished:       true,
+		Timestamp:      now.Add(-time.Hour),
+		TTL:            time.Second, // expired TTL
+		GraceUntil:     &expiredGrace,
+		FileIdentifier: "inode",
+		FileStateOS:    osState,
+		Type:           "log",
+	}
+	st.Id = st.ID()
+
+	r.states.Update(st)
+	r.stateIDCache[st.ID()] = struct{}{}
+	r.flushRegistry()
+
+	var protectActive = true
+	r.SetProtectedStateChecker(func() map[string]struct{} {
+		if !protectActive {
+			return nil
+		}
+		return map[string]struct{}{st.ID(): {}}
+	})
+
+	// 1. Under protection: Cleanup & BoltDB must retain state with Offset=123.
+	r.gcRequired = true
+	r.gcStates()
+	if got := r.states.Count(); got != 1 {
+		t.Fatalf("protected state was evicted by gcStates, count=%d, want 1", got)
+	}
+	if prev := r.states.FindPrevious(st); prev.Offset != 123 {
+		t.Fatalf("protected state offset = %d, want 123", prev.Offset)
+	}
+	if _, err := bkStorage.Get(r.getStateStorageKey(st)); err != nil {
+		t.Fatalf("protected state was deleted from BoltDB: %v", err)
+	}
+
+	// Verify BoltDB reopen still yields offset=123.
+	rReopen, err := New(cfg.Registry{FlushTimeout: time.Hour, GcFrequency: time.Minute}, "inode")
+	if err != nil {
+		t.Fatalf("reopen registrar failed: %v", err)
+	}
+	if prev := rReopen.states.FindPrevious(st); prev.Offset != 123 {
+		t.Fatalf("reopened registrar lost protected state offset=%d, want 123", prev.Offset)
+	}
+
+	// 2. Remove protection: next gcStates cleans up both memory and BoltDB.
+	protectActive = false
+	r.gcRequired = true
+	r.gcStates()
+	if got := r.states.Count(); got != 0 {
+		t.Fatalf("unprotected expired state was not cleaned, count=%d, want 0", got)
+	}
+	if _, err := bkStorage.Get(r.getStateStorageKey(st)); err != bkStorage.ErrNotFound {
+		t.Fatalf("unprotected state BoltDB key err = %v, want ErrNotFound", err)
+	}
+}
