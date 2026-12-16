@@ -13,14 +13,41 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/elastic/beats/filebeat/channel"
+	filebeatinput "github.com/elastic/beats/filebeat/input"
+	"github.com/elastic/beats/filebeat/util"
+	"github.com/elastic/beats/libbeat/common"
 	commonfile "github.com/elastic/beats/libbeat/common/file"
 	"github.com/elastic/beats/libbeat/common/match"
 	"github.com/elastic/beats/libbeat/reader/multiline"
 
 	cfg "github.com/TencentBlueKing/bkunifylogbeat/config"
 )
+
+type dryRunOutlet struct {
+	done chan struct{}
+	once sync.Once
+}
+
+func (o *dryRunOutlet) Close() error {
+	o.once.Do(func() { close(o.done) })
+	return nil
+}
+
+func (o *dryRunOutlet) Done() <-chan struct{} {
+	return o.done
+}
+
+func (o *dryRunOutlet) OnEvent(*util.Data) bool {
+	return true
+}
+
+func dryRunConnector(*common.Config, *common.MapStrPointer) (channel.Outleter, error) {
+	return &dryRunOutlet{done: make(chan struct{})}, nil
+}
 
 type logRuntimePrecheck struct {
 	Paths         []string          `config:"paths"`
@@ -37,20 +64,48 @@ func prevalidateTaskRuntimeConfig(tc *cfg.TaskConfig) error {
 	if tc == nil || tc.RawConfig == nil {
 		return nil
 	}
-	if tc.Type != "" && tc.Type != "log" {
+	inputType := tc.Type
+	if inputType == "" {
+		inputType = "log"
+	}
+	if inputType != "log" && inputType != "docker" {
 		return nil
 	}
+
 	pre := logRuntimePrecheck{
 		ScanFrequency: 10 * time.Second,
 	}
 	if err := tc.RawConfig.Unpack(&pre); err != nil {
 		return fmt.Errorf("invalid input config for task %s: %w", tc.ID, err)
 	}
-	if len(pre.Paths) == 0 {
+	if inputType == "log" && len(pre.Paths) == 0 {
 		return fmt.Errorf("invalid input config for task %s: no paths defined", tc.ID)
 	}
 	if pre.CleanInactive != 0 && pre.IgnoreOlder == 0 {
 		return fmt.Errorf("invalid input config for task %s: ignore_older must be enabled when clean_inactive is used", tc.ID)
+	}
+
+	// 复用 Beats 真实 Input 工厂校验二级配置（如 max_bytes: 0、backoff、multiline/json 组合与 recursive_glob），
+	// 在停用旧任务前暴露全部构造期配置错误；传入拷贝配置且立即关闭，不打开文件也不改写全局状态。
+	factory, err := filebeatinput.GetFactory(inputType)
+	if err != nil {
+		return fmt.Errorf("invalid input config for task %s: %w", tc.ID, err)
+	}
+	rawCopy, err := common.NewConfigFrom(tc.RawConfig)
+	if err != nil {
+		return fmt.Errorf("invalid input config for task %s: %w", tc.ID, err)
+	}
+	done := make(chan struct{})
+	ipt, err := factory(rawCopy, dryRunConnector, filebeatinput.Context{
+		Done:     done,
+		BeatDone: done,
+	})
+	close(done)
+	if err != nil {
+		return fmt.Errorf("invalid input config for task %s: %w", tc.ID, err)
+	}
+	if ipt != nil {
+		ipt.Stop()
 	}
 	return nil
 }
@@ -85,28 +140,26 @@ func validateReliableTasks(mainCfg cfg.Config, tasks map[string]*cfg.TaskConfig)
 		}
 		seenInputs[tc.InputID] = taskID
 
-		for _, pattern := range tc.Paths {
-			matches, err := filepath.Glob(pattern)
-			if err != nil {
+		matchedFiles, _, matchErr := matchTaskFiles(tc, false)
+		if matchErr != nil {
+			return fmt.Errorf("match files for task %s: %w", taskID, matchErr)
+		}
+		for _, af := range matchedFiles {
+			info, statErr := os.Stat(af.Path)
+			if statErr != nil || info.IsDir() {
 				continue
 			}
-			for _, match := range matches {
-				info, statErr := os.Stat(match)
-				if statErr != nil || info.IsDir() {
-					continue
-				}
-				osID := commonfile.GetOSState(info).String()
-				if osID == "" {
-					continue
-				}
-				if prevID, dup := seenInodes[osID]; dup && prevID != taskID {
-					return fmt.Errorf(
-						"reliable mode forbids overlapping file %s (inode %s) between tasks %s and %s",
-						match, osID, prevID, taskID,
-					)
-				}
-				seenInodes[osID] = taskID
+			osID := commonfile.GetOSState(info).String()
+			if osID == "" {
+				continue
 			}
+			if prevID, dup := seenInodes[osID]; dup && prevID != taskID {
+				return fmt.Errorf(
+					"reliable mode forbids overlapping file %s (inode %s) between tasks %s and %s",
+					af.Path, osID, prevID, taskID,
+				)
+			}
+			seenInodes[osID] = taskID
 		}
 	}
 

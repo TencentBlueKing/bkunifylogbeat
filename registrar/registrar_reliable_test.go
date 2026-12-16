@@ -128,15 +128,33 @@ func TestRegistrarGCStatesPreservesProtectedExpiredTTLAndGraceUntil(t *testing.T
 	r.stateIDCache[st.ID()] = struct{}{}
 	r.flushRegistry()
 
+	var protectReady = false
 	var protectActive = true
-	r.SetProtectedStateChecker(func() map[string]struct{} {
-		if !protectActive {
-			return nil
+	r.SetProtectedStateChecker(func() (map[string]struct{}, bool) {
+		if !protectReady {
+			return nil, false
 		}
-		return map[string]struct{}{st.ID(): {}}
+		if !protectActive {
+			return nil, true
+		}
+		return map[string]struct{}{st.ID(): {}}, true
 	})
 
-	// 1. Under protection: Cleanup & BoltDB must retain state with Offset=123.
+	// 0. Before protection scope is ready (ready=false): GC defers while gcRequired stays true and ACKs keep flushing.
+	r.gcRequired = true
+	r.flushRegistry()
+	if !r.gcRequired {
+		t.Fatalf("r.gcRequired must remain true when protection checker returns ready=false")
+	}
+	if got := r.states.Count(); got != 1 {
+		t.Fatalf("deferred GC must preserve states, count=%d, want 1", got)
+	}
+	if _, err := bkStorage.Get(r.getStateStorageKey(st)); err != nil {
+		t.Fatalf("deferred GC deleted BoltDB key: %v", err)
+	}
+
+	// 1. Under protection (ready=true): Cleanup & BoltDB must retain state with Offset=123.
+	protectReady = true
 	r.gcRequired = true
 	r.gcStates()
 	if got := r.states.Count(); got != 1 {

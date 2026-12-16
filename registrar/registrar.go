@@ -83,7 +83,7 @@ type Registrar struct {
 	stateGrace            time.Duration
 	now                   func() time.Time
 	protectedCheckerMu    sync.RWMutex
-	protectedStateChecker func() map[string]struct{}
+	protectedStateChecker func() (map[string]struct{}, bool)
 }
 
 // New creates a new Registrar instance, updating the registry file on
@@ -233,7 +233,8 @@ func (r *Registrar) Stop() {
 }
 
 // SetProtectedStateChecker 注册受保护文件身份集合回调，防止可靠模式下仍在任务匹配或延迟重载中的状态被 gcStates 误清理。
-func (r *Registrar) SetProtectedStateChecker(fn func() map[string]struct{}) {
+// 回调返回 ready=false 表示任务保护范围尚未就绪（如启动中），gcStates 会本轮延后清理并保持 gcRequired=true。
+func (r *Registrar) SetProtectedStateChecker(fn func() (map[string]struct{}, bool)) {
 	r.protectedCheckerMu.Lock()
 	r.protectedStateChecker = fn
 	r.protectedCheckerMu.Unlock()
@@ -493,7 +494,11 @@ func (r *Registrar) gcStates() {
 
 	var protected map[string]struct{}
 	if checker != nil {
-		protected = checker()
+		var ready bool
+		protected, ready = checker()
+		if !ready {
+			return
+		}
 	}
 
 	now := r.currentTime()

@@ -10,7 +10,6 @@ package beater
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -161,10 +160,8 @@ func (m *Manager) LastReloadResult() ReloadResult {
 	return m.lastReloadResult
 }
 
-// ProtectedStateIDs computes the file.State.ID set for files currently matched by
-// active and stopping tasks without calling back into Registrar.
-func (m *Manager) ProtectedStateIDs() map[string]struct{} {
-	m.reloadMu.Lock()
+func (m *Manager) snapshotTaskConfigs() ([]*cfg.TaskConfig, string) {
+	m.tasksMu.RLock()
 	configs := make([]*cfg.TaskConfig, 0, len(m.tasks)+len(m.stoppingTasks))
 	fileIdentifier := m.config.FileIdentifier
 	for _, t := range m.tasks {
@@ -177,71 +174,77 @@ func (m *Manager) ProtectedStateIDs() map[string]struct{} {
 			configs = append(configs, st.cfg)
 		}
 	}
-	m.reloadMu.Unlock()
-
+	m.tasksMu.RUnlock()
 	if fileIdentifier == "" {
 		fileIdentifier = "inode"
 	}
-
-	protected := make(map[string]struct{})
-	for _, tc := range configs {
-		for _, pattern := range tc.Paths {
-			matches, err := filepath.Glob(pattern)
-			if err != nil {
-				continue
-			}
-			for _, match := range matches {
-				info, statErr := os.Stat(match)
-				if statErr != nil || info.IsDir() {
-					continue
-				}
-				st := file.NewState(info, match, "log", nil, fileIdentifier)
-				if id := st.ID(); id != "" {
-					protected[id] = struct{}{}
-				}
-			}
-		}
-	}
-	return protected
+	return configs, fileIdentifier
 }
 
-// ActiveMatchedFiles returns all concrete file paths currently matched by active
-// and stopping tasks. It returns (nil, false) until Manager.Start completes or if
-// any task glob fails, forcing cold-start recovery throttling to stay conservative.
-func (m *Manager) ActiveMatchedFiles() ([]string, bool) {
+// ProtectedStateIDs computes the file.State.ID set for files currently matched by
+// active and stopping tasks without calling back into Registrar or blocking on reloadMu.
+// It returns (nil, false) before Manager.Start completes or if file discovery fails,
+// so Registrar defers state GC cleanly while keeping ACKs and persistence active.
+func (m *Manager) ProtectedStateIDs() (map[string]struct{}, bool) {
 	if m == nil || !m.started.Load() {
 		return nil, false
 	}
-	m.reloadMu.Lock()
-	configs := make([]*cfg.TaskConfig, 0, len(m.tasks)+len(m.stoppingTasks))
-	for _, t := range m.tasks {
-		if t != nil && t.Config != nil {
-			configs = append(configs, t.Config)
-		}
-	}
-	for _, st := range m.stoppingTasks {
-		if st != nil && st.cfg != nil {
-			configs = append(configs, st.cfg)
-		}
-	}
-	m.reloadMu.Unlock()
+	configs, fileIdentifier := m.snapshotTaskConfigs()
 
-	var files []string
-	seen := make(map[string]struct{})
+	protected := make(map[string]struct{})
 	for _, tc := range configs {
-		for _, pattern := range tc.Paths {
-			matches, err := filepath.Glob(pattern)
-			if err != nil {
+		matched, _, err := matchTaskFiles(tc, false)
+		if err != nil {
+			return nil, false
+		}
+		for _, af := range matched {
+			info, statErr := os.Stat(af.Path)
+			if statErr != nil {
+				if os.IsNotExist(statErr) {
+					continue
+				}
 				return nil, false
 			}
-			for _, match := range matches {
-				clean := filepath.Clean(match)
-				if _, ok := seen[clean]; !ok {
-					seen[clean] = struct{}{}
-					files = append(files, clean)
-				}
+			if info.IsDir() {
+				continue
+			}
+			st := file.NewState(info, af.Path, "log", nil, fileIdentifier)
+			if id := st.ID(); id != "" {
+				protected[id] = struct{}{}
 			}
 		}
+	}
+	return protected, true
+}
+
+// ActiveMatchedFiles returns all concrete file descriptors currently matched by active
+// and stopping tasks. It returns (nil, false) until Manager.Start completes or if
+// any task glob fails, forcing cold-start recovery throttling to stay conservative.
+func (m *Manager) ActiveMatchedFiles() ([]ActiveMatchedFile, bool) {
+	if m == nil || !m.started.Load() {
+		return nil, false
+	}
+	configs, _ := m.snapshotTaskConfigs()
+
+	byPath := make(map[string]ActiveMatchedFile)
+	order := make([]string, 0)
+	for _, tc := range configs {
+		matched, _, err := matchTaskFiles(tc, true)
+		if err != nil {
+			return nil, false
+		}
+		for _, af := range matched {
+			if prev, exists := byPath[af.Path]; exists {
+				byPath[af.Path] = mergeActiveMatchedFile(prev, af)
+			} else {
+				byPath[af.Path] = af
+				order = append(order, af.Path)
+			}
+		}
+	}
+	files := make([]ActiveMatchedFile, 0, len(order))
+	for _, p := range order {
+		files = append(files, byPath[p])
 	}
 	return files, true
 }
@@ -268,12 +271,93 @@ func (m *Manager) applyPendingReloadLocked() ReloadResult {
 	return res
 }
 
+func mapReplacedOldTasks(removeTasks map[string]*task.Task, addTasks map[string]*cfg.TaskConfig) map[string][]*cfg.TaskConfig {
+	result := make(map[string][]*cfg.TaskConfig)
+	if len(removeTasks) == 0 || len(addTasks) == 0 {
+		return result
+	}
+
+	oldIDs := make([]string, 0, len(removeTasks))
+	for id := range removeTasks {
+		oldIDs = append(oldIDs, id)
+	}
+	sort.Strings(oldIDs)
+
+	newIDs := make([]string, 0, len(addTasks))
+	for id := range addTasks {
+		newIDs = append(newIDs, id)
+	}
+	sort.Strings(newIDs)
+
+	claimedOld := make(map[string]bool, len(oldIDs))
+	claimedNew := make(map[string]bool, len(newIDs))
+
+	// Pass 1: associate by path overlap (physical log stream replacement),
+	// so config index shifts or secondary file renames still pair cleanly.
+	for _, oldID := range oldIDs {
+		t := removeTasks[oldID]
+		if t == nil || t.Config == nil {
+			continue
+		}
+		var matches []string
+		for _, newID := range newIDs {
+			if tasksMayOverlap(t.Config, addTasks[newID]) {
+				matches = append(matches, newID)
+			}
+		}
+		if len(matches) > 0 {
+			claimedOld[oldID] = true
+			for _, newID := range matches {
+				result[newID] = append(result[newID], t.Config)
+				claimedNew[newID] = true
+			}
+		}
+	}
+
+	// Pass 2: associate remaining pairs by exact SourceSlot (sec:<file>#<idx> / main#<idx>)
+	// for in-place config slot edits where paths themselves were modified.
+	slotToNewID := make(map[string]string, len(newIDs))
+	ambiguousSlots := make(map[string]bool)
+	for _, newID := range newIDs {
+		if claimedNew[newID] {
+			continue
+		}
+		slot := addTasks[newID].SourceSlot
+		if slot == "" {
+			continue
+		}
+		if _, dup := slotToNewID[slot]; dup {
+			ambiguousSlots[slot] = true
+			continue
+		}
+		slotToNewID[slot] = newID
+	}
+	for _, oldID := range oldIDs {
+		if claimedOld[oldID] {
+			continue
+		}
+		t := removeTasks[oldID]
+		if t == nil || t.Config == nil || t.Config.SourceSlot == "" {
+			continue
+		}
+		slot := t.Config.SourceSlot
+		if ambiguousSlots[slot] {
+			continue
+		}
+		if newID, ok := slotToNewID[slot]; ok {
+			result[newID] = append(result[newID], t.Config)
+			claimedOld[oldID] = true
+		}
+	}
+	return result
+}
+
 func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Time) ReloadResult {
 	reloadTasks := make(map[string]*cfg.TaskConfig)
 	removeTasks := make(map[string]*task.Task)
-	removedConfigs := make(map[string]*cfg.TaskConfig)
 	addTasks := make(map[string]*cfg.TaskConfig)
 
+	m.tasksMu.RLock()
 	for taskID, taskInst := range m.tasks {
 		if newCfg, ok := snap.tasks[taskID]; ok {
 			if taskInst.Config != nil && taskInst.Config.Same(newCfg) {
@@ -282,9 +366,6 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 			}
 		}
 		removeTasks[taskID] = taskInst
-		if taskInst != nil && taskInst.Config != nil {
-			removedConfigs[taskID] = taskInst.Config
-		}
 	}
 
 	for taskID, newCfg := range snap.tasks {
@@ -295,9 +376,13 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 		}
 		addTasks[taskID] = newCfg
 	}
+	stoppingCount := len(m.stoppingTasks)
+	m.tasksMu.RUnlock()
+
+	replacedOldByNewID := mapReplacedOldTasks(removeTasks, addTasks)
 
 	blocked := m.isOutputBlocked != nil && m.isOutputBlocked()
-	if (len(removeTasks) > 0 || len(m.stoppingTasks) > 0) && blocked {
+	if (len(removeTasks) > 0 || stoppingCount > 0) && blocked {
 		m.pendingSnapshot = snap
 		managerReloadDeferred.Set(1)
 		res := ReloadResult{
@@ -308,7 +393,7 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 		}
 		logp.L.Infof(
 			"[Reload] version=%d source=%s status=%s elapsed_ms=%d stopping=%d reason=%s",
-			res.Version, snap.source, res.Status, res.Elapsed.Milliseconds(), len(m.stoppingTasks), res.Reason,
+			res.Version, snap.source, res.Status, res.Elapsed.Milliseconds(), stoppingCount, res.Reason,
 		)
 		return res
 	}
@@ -327,6 +412,7 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 		}
 		sort.Strings(ids)
 
+		m.tasksMu.Lock()
 		for _, id := range ids {
 			t := removeTasks[id]
 			delete(m.tasks, id)
@@ -341,7 +427,10 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 			}
 			m.stoppingTasks[id] = st
 			currentStopping = append(currentStopping, st)
+		}
+		m.tasksMu.Unlock()
 
+		for _, st := range currentStopping {
 			go func(entry *stoppingTask) {
 				if err := entry.task.Stop(); err != nil {
 					logp.L.Errorf("stop task fail, taskID=>%s, err=>%v", entry.id, err)
@@ -364,13 +453,16 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 		select {
 		case <-entry.done:
 			timer.Stop()
+			m.tasksMu.Lock()
 			if cur, ok := m.stoppingTasks[entry.id]; ok && cur == entry {
 				delete(m.stoppingTasks, entry.id)
 			}
+			m.tasksMu.Unlock()
 		case <-timer.C:
 		}
 	}
 	// Sweep any entry that finished right before we proceed.
+	m.tasksMu.Lock()
 	for _, entry := range currentStopping {
 		select {
 		case <-entry.done:
@@ -380,6 +472,7 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 		default:
 		}
 	}
+	m.tasksMu.Unlock()
 
 	var lastStates []file.State
 	if Registrar != nil {
@@ -410,12 +503,26 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 			if err := startTaskFn(taskCfg, lastStates); err != nil {
 				logp.L.Errorf("start task fail, taskID=>%s, err=>%v", id, err)
 				startErrors = append(startErrors, fmt.Sprintf("%s: %v", id, err))
-				// 若因旧任务被停而替换失败且未进入 stopping 态，尝试回滚保留原任务继续采集（P1-02）。
-				if oldCfg, hadOld := removedConfigs[id]; hadOld && !m.blockedByStoppingLocked(oldCfg) {
+				// 按本轮显式新旧替换关联回滚原任务，确认已退出且无活跃/退出冲突后再恢复（P1-02）。
+				for _, oldCfg := range replacedOldByNewID[id] {
+					if m.blockedByStoppingLocked(oldCfg) {
+						msg := fmt.Sprintf("rollback %s skipped: old task still stopping", oldCfg.ID)
+						logp.L.Errorf("[Reload] version=%d %s", snap.version, msg)
+						startErrors = append(startErrors, msg)
+						continue
+					}
+					if m.overlapsActiveTaskLocked(oldCfg) {
+						msg := fmt.Sprintf("rollback %s skipped: conflicts with active task", oldCfg.ID)
+						logp.L.Errorf("[Reload] version=%d %s", snap.version, msg)
+						startErrors = append(startErrors, msg)
+						continue
+					}
 					if rbErr := startTaskFn(oldCfg, lastStates); rbErr != nil {
-						logp.L.Errorf("rollback old task fail, taskID=>%s, err=>%v", id, rbErr)
+						msg := fmt.Sprintf("rollback %s failed: %v", oldCfg.ID, rbErr)
+						logp.L.Errorf("[Reload] version=%d %s", snap.version, msg)
+						startErrors = append(startErrors, msg)
 					} else {
-						logp.L.Warnf("[Reload] version=%d rolled back task %s after new config start failure", snap.version, id)
+						logp.L.Warnf("[Reload] version=%d rolled back old task %s after new task %s start failure", snap.version, oldCfg.ID, id)
 					}
 				}
 			}
@@ -448,14 +555,19 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 		return res
 	}
 
-	if len(m.stoppingTasks) > 0 || deferredByStopping {
+	m.tasksMu.RLock()
+	remainingStopping := len(m.stoppingTasks)
+	activeCount := len(m.tasks)
+	m.tasksMu.RUnlock()
+
+	if remainingStopping > 0 || deferredByStopping {
 		m.pendingSnapshot = snap
 		managerReloadDeferred.Set(1)
 		res := ReloadResult{
 			Version: snap.version,
 			Status:  ReloadDeferredStopping,
 			Elapsed: time.Since(startAt),
-			Reason:  fmt.Sprintf("%d stopping task(s) did not exit within budget", len(m.stoppingTasks)),
+			Reason:  fmt.Sprintf("%d stopping task(s) did not exit within budget", remainingStopping),
 		}
 		logp.L.Warnf(
 			"[Reload] version=%d source=%s status=%s elapsed_ms=%d reason=%s",
@@ -466,7 +578,9 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 
 	m.pendingSnapshot = nil
 	managerReloadDeferred.Set(0)
+	m.tasksMu.Lock()
 	m.config = snap.config
+	m.tasksMu.Unlock()
 	res := ReloadResult{
 		Version: snap.version,
 		Status:  ReloadApplied,
@@ -474,15 +588,40 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 	}
 	logp.L.Infof(
 		"[Reload] version=%d source=%s status=%s elapsed_ms=%d active_tasks=%d",
-		res.Version, snap.source, res.Status, res.Elapsed.Milliseconds(), len(m.tasks),
+		res.Version, snap.source, res.Status, res.Elapsed.Milliseconds(), activeCount,
 	)
 	return res
+}
+
+func (m *Manager) overlapsActiveTaskLocked(candidate *cfg.TaskConfig) bool {
+	if candidate == nil {
+		return false
+	}
+	m.tasksMu.RLock()
+	defer m.tasksMu.RUnlock()
+	if _, sameID := m.tasks[candidate.ID]; sameID {
+		return true
+	}
+	for _, t := range m.tasks {
+		if t == nil || t.Config == nil {
+			continue
+		}
+		if candidate.InputID != "" && t.Config.InputID == candidate.InputID {
+			return true
+		}
+		if tasksMayOverlap(candidate, t.Config) {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) blockedByStoppingLocked(taskCfg *cfg.TaskConfig) bool {
 	if taskCfg == nil {
 		return false
 	}
+	m.tasksMu.RLock()
+	defer m.tasksMu.RUnlock()
 	if _, sameID := m.stoppingTasks[taskCfg.ID]; sameID {
 		return true
 	}
@@ -506,10 +645,12 @@ func (m *Manager) onStoppingTaskExited(entry *stoppingTask) {
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
 
+	m.tasksMu.Lock()
 	if cur, ok := m.stoppingTasks[entry.id]; ok && cur == entry {
 		delete(m.stoppingTasks, entry.id)
 	}
-	if m.stopped.Load() || m.pendingSnapshot == nil {
+	m.tasksMu.Unlock()
+	if m.stopped.Load() || m.pendingSnapshot == nil || m.lastReloadResult.Status != ReloadDeferredStopping {
 		return
 	}
 	if m.isOutputBlocked != nil && m.isOutputBlocked() {

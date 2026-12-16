@@ -39,7 +39,27 @@ import (
 	"github.com/TencentBlueKing/bkunifylogbeat/task/input"
 )
 
-var publishBeatEvent = beat.SendEvent
+var (
+	publishBeatMu    sync.RWMutex
+	publishBeatEvent = beat.SendEvent
+)
+
+// SetEventPublisherForTest overrides beat.SendEvent for Task emission in tests.
+func SetEventPublisherForTest(fn func(beat.Event) bool) func() {
+	publishBeatMu.Lock()
+	prev := publishBeatEvent
+	if fn == nil {
+		publishBeatEvent = beat.SendEvent
+	} else {
+		publishBeatEvent = fn
+	}
+	publishBeatMu.Unlock()
+	return func() {
+		publishBeatMu.Lock()
+		publishBeatEvent = prev
+		publishBeatMu.Unlock()
+	}
+}
 
 // Task 采集任务具体实现，负责filebeat采集事件处理、过滤、打包，并发送到采集框架
 type Task struct {
@@ -170,7 +190,10 @@ func (task *Task) Run() {
 			base.CrawlerPackageSendTotal.Add(1)
 			beatEvent := event.(beat.Event)
 			beatEvent = bkpipe_multi.SetEventTaskID(beatEvent, task.Config.ID)
-			publishBeatEvent(beatEvent)
+			publishBeatMu.RLock()
+			pub := publishBeatEvent
+			publishBeatMu.RUnlock()
+			pub(beatEvent)
 		}
 	}
 }

@@ -104,6 +104,7 @@ type Manager struct {
 
 	// 可靠模式版本化 Reload 单一协调器状态与停止中任务追踪。
 	reloadMu         sync.Mutex
+	tasksMu          sync.RWMutex
 	reloadVersion    atomic.Uint64
 	pendingSnapshot  *reloadSnapshot
 	stoppingTasks    map[string]*stoppingTask
@@ -210,10 +211,12 @@ func (m *Manager) Stop() error {
 		_ = m.configureAdaptiveScan(cfg.AdaptiveScanConfig{Enabled: false})
 
 		m.reloadMu.Lock()
+		m.tasksMu.RLock()
 		active := make([]*task.Task, 0, len(m.tasks))
 		for _, t := range m.tasks {
 			active = append(active, t)
 		}
+		m.tasksMu.RUnlock()
 		m.pendingSnapshot = nil
 		m.reloadMu.Unlock()
 
@@ -252,9 +255,11 @@ func (m *Manager) Reload(config cfg.Config) {
 	addTasks := make(map[string]*cfg.TaskConfig)
 
 	//step 1: 生成原来的任务清单
+	m.tasksMu.RLock()
 	for taskID, taskInst := range m.tasks {
 		removeTasks[taskID] = taskInst.Config
 	}
+	m.tasksMu.RUnlock()
 
 	//step 2: 根据新配置找出有变动的任务列表
 	for taskID, taskConfig := range newTasks {
@@ -317,7 +322,9 @@ func (m *Manager) Reload(config cfg.Config) {
 	}
 
 	//step 5: 重设beats配置
+	m.tasksMu.Lock()
 	m.config = config
+	m.tasksMu.Unlock()
 }
 
 // configureAdaptiveScan 以完整 hooks bundle 为单位替换自适应扫描控制器。
@@ -374,7 +381,10 @@ func (m *Manager) configureAdaptiveScan(config cfg.AdaptiveScanConfig) error {
 
 // startTask 启动任务，调用filebeat.runner开始进行日志采集
 func (m *Manager) startTask(config *cfg.TaskConfig, lastStates []file.State) error {
-	if _, ok := m.tasks[config.ID]; ok {
+	m.tasksMu.RLock()
+	_, exists := m.tasks[config.ID]
+	m.tasksMu.RUnlock()
+	if exists {
 		return fmt.Errorf("task with same ID already exists: %s", config.ID)
 	}
 	if err := m.validateDirectTask(config); err != nil {
@@ -393,36 +403,51 @@ func (m *Manager) startTask(config *cfg.TaskConfig, lastStates []file.State) err
 	}
 	taskInst.Start()
 
+	m.tasksMu.Lock()
+	if _, dup := m.tasks[config.ID]; dup {
+		m.tasksMu.Unlock()
+		_ = taskInst.Stop()
+		return fmt.Errorf("task with same ID already exists: %s", config.ID)
+	}
 	m.wg.Add(1)
 	m.tasks[config.ID] = taskInst
 	taskActive.Add(1)
+	m.tasksMu.Unlock()
 	return nil
 }
 
 // removeTask 移除任务，停止filebeat.runner
 func (m *Manager) removeTask(taskID string) error {
-	var err error
-	if _, ok := m.tasks[taskID]; !ok {
+	m.tasksMu.RLock()
+	taskInst, ok := m.tasks[taskID]
+	m.tasksMu.RUnlock()
+	if !ok {
 		return fmt.Errorf("task is not exists, taskID=>%s", taskID)
 	}
-	err = m.tasks[taskID].Stop()
+	err := taskInst.Stop()
 	if err != nil {
 		taskError.Add(1)
 		return err
 	}
-	m.wg.Done()
-	delete(m.tasks, taskID)
-	taskActive.Sub(1)
+	m.tasksMu.Lock()
+	if cur, ok := m.tasks[taskID]; ok && cur == taskInst {
+		delete(m.tasks, taskID)
+		m.wg.Done()
+		taskActive.Sub(1)
+	}
+	m.tasksMu.Unlock()
 	return nil
 }
 
 // reloadTask 任务重载
 func (m *Manager) reloadTask(taskID string) error {
-	var err error
-	if _, ok := m.tasks[taskID]; !ok {
+	m.tasksMu.RLock()
+	taskInst, ok := m.tasks[taskID]
+	m.tasksMu.RUnlock()
+	if !ok {
 		return fmt.Errorf("task is not exists, taskID=>%s", taskID)
 	}
-	err = m.tasks[taskID].Reload()
+	err := taskInst.Reload()
 	if err != nil {
 		taskError.Add(1)
 		return err

@@ -234,6 +234,9 @@ type TaskConfig struct {
 	Output common.ConfigNamespace `config:"output"`
 
 	RawConfig *beat.Config
+
+	// SourceSlot tracks which main/secondary config slot produced this task (never hashes into ID).
+	SourceSlot string
 }
 
 func (c *TaskConfig) GetExtMeta() map[string]interface{} {
@@ -484,6 +487,7 @@ func loadTasks(config Config, strict bool) (map[string]*TaskConfig, error) {
 			continue
 		}
 
+		task.SourceSlot = fmt.Sprintf("main#%d", i)
 		tasks[task.ID] = task
 	}
 	return tasks, nil
@@ -565,6 +569,7 @@ func getTasks(config Config, strict bool) (map[string]*TaskConfig, error) {
 					logp.L.Errorf("Error reading config file: %v", err)
 					continue
 				}
+				task.SourceSlot = fmt.Sprintf("sec:%s#%d", filepath.Clean(path), i)
 				tasks[task.ID] = task
 			}
 		}

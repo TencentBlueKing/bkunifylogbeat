@@ -182,9 +182,18 @@ func makeTempUnixMockGSE(t *testing.T, allowConn *atomic.Bool, allowConf *atomic
 }
 
 func TestReliableBacklogChecker(t *testing.T) {
+	restoreReliable := outputgse.SetActiveReliableForTest(true)
+	defer restoreReliable()
+
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "app.log")
-	require.NoError(t, os.WriteFile(logPath, make([]byte, 500), 0o600))
+	payload := make([]byte, 500)
+	require.NoError(t, os.WriteFile(logPath, payload, 0o600))
+	info, err := os.Stat(logPath)
+	require.NoError(t, err)
+	realState := file.NewState(info, logPath, "log", nil, file.IdentifierInode)
+	realState.Offset = 10
+	realState.Finished = true
 
 	prevReg := Registrar
 	defer func() { Registrar = prevReg }()
@@ -197,7 +206,7 @@ func TestReliableBacklogChecker(t *testing.T) {
 	assert.False(t, hasBacklog)
 
 	// Active files not ready -> unknown
-	checker = NewBacklogChecker(100, func() ([]string, bool) { return nil, false }, func() []file.State { return nil }, func() (int64, bool) { return 0, true })
+	checker = NewBacklogChecker(100, func() ([]ActiveMatchedFile, bool) { return nil, false }, func() []file.State { return nil }, func() (int64, bool) { return 0, true })
 	hasBacklog, known = checker()
 	assert.False(t, known)
 	assert.False(t, hasBacklog)
@@ -208,37 +217,191 @@ func TestReliableBacklogChecker(t *testing.T) {
 	assert.False(t, known)
 	assert.False(t, hasBacklog)
 
-	// Cold-start ResetStates marks historical states Finished=true; matched disk backlog must still be detected (P1-04).
-	states := []file.State{{Source: logPath, Offset: 100, Finished: true}}
+	newLimiter := func(c bkcommon.BacklogChecker) *bkcommon.AdaptiveFlowLimiter {
+		lim := bkcommon.NewAdaptiveFlowLimiter(bkcommon.RateLimitConfig{
+			RecoveryBytesPerSec:           1024,
+			BurstBytes:                    512,
+			RecoveryExitIdleWindow:        30 * time.Second,
+			RecoveryBacklogThresholdBytes: 100,
+			RecoveryMaxDuration:           10 * time.Minute,
+		})
+		lim.SetBacklogChecker(c)
+		lim.MaybeActivateColdStart()
+		return lim
+	}
+
+	// Scenario 1: Same inode, confirmed offset=10, Finished=true -> known=true, hasBacklog=true, limiter activates.
 	checker = NewBacklogChecker(
 		100,
-		func() ([]string, bool) { return []string{logPath}, true },
-		func() []file.State { return states },
+		func() ([]ActiveMatchedFile, bool) {
+			return []ActiveMatchedFile{{Path: logPath, TailFiles: false, StartModeKnown: true}}, true
+		},
+		func() []file.State { return []file.State{realState} },
 		func() (int64, bool) { return 1, true },
 	)
 	hasBacklog, known = checker()
 	assert.True(t, known)
 	assert.True(t, hasBacklog)
+	lim1 := newLimiter(checker)
+	assert.True(t, lim1.IsRecoveryActive(), "same inode Finished=true backlog must activate cold-start recovery")
 
-	// Verify cold-start AdaptiveFlowLimiter activates immediately with Finished=true state (T06/T18).
-	lim := bkcommon.NewAdaptiveFlowLimiter(bkcommon.RateLimitConfig{
-		RecoveryBytesPerSec:           1024,
-		BurstBytes:                    1024,
-		RecoveryExitIdleWindow:        30 * time.Second,
-		RecoveryBacklogThresholdBytes: 100,
-		RecoveryMaxDuration:           10 * time.Minute,
-	})
-	lim.SetBacklogChecker(checker)
-	lim.MaybeActivateColdStart()
-	assert.True(t, lim.IsRecoveryActive(), "cold-start recovery throttling must activate when disk unread > threshold despite ResetStates Finished=true")
+	// Scenario 2: Same path rotated to brand-new inode; old state had Offset > fileSize on same Source -> must NOT reuse old offset.
+	oldRotatedState := realState
+	require.NoError(t, os.Remove(logPath))
+	require.NoError(t, os.WriteFile(logPath, payload, 0o600))
+	oldRotatedState.Offset = 5000 // > 500 bytes of new file; stale inode must be ignored
+	checker = NewBacklogChecker(
+		100,
+		func() ([]ActiveMatchedFile, bool) {
+			return []ActiveMatchedFile{{Path: logPath, TailFiles: false, StartModeKnown: true}}, true
+		},
+		func() []file.State { return []file.State{oldRotatedState} },
+		func() (int64, bool) { return 1, true },
+	)
+	hasBacklog, known = checker()
+	assert.True(t, known)
+	assert.True(t, hasBacklog, "rotated new inode with tail_files=false must count full file size instead of reusing old inode offset")
+	assert.True(t, newLimiter(checker).IsRecoveryActive())
+
+	// Scenario 3: No historical state, tail_files=false -> counts full size -> backlog true, limiter activates (T06/T18).
+	checker = NewBacklogChecker(
+		100,
+		func() ([]ActiveMatchedFile, bool) {
+			return []ActiveMatchedFile{{Path: logPath, TailFiles: false, StartModeKnown: true}}, true
+		},
+		func() []file.State { return nil },
+		func() (int64, bool) { return 1, true },
+	)
+	hasBacklog, known = checker()
+	assert.True(t, known)
+	assert.True(t, hasBacklog)
+	limUnseenFromStart := newLimiter(checker)
+	assert.True(t, limUnseenFromStart.IsRecoveryActive())
+	// With burst=512 & rate=1024 B/s, charging burst then a 256-byte batch must be rate-limited even with queueActive=1.
+	require.NoError(t, limUnseenFromStart.Wait(nil, 512, nil, nil))
+	waitStart := time.Now()
+	require.NoError(t, limUnseenFromStart.Wait(nil, 256, nil, nil))
+	assert.GreaterOrEqual(t, time.Since(waitStart), 150*time.Millisecond, "T06/T18 initial batch must be rate-limited under shallow queue when unseen backlog > threshold")
+
+	// Scenario 4 (control group): No historical state, tail_files=true -> starts at EOF -> backlog false, limiter inactive.
+	checker = NewBacklogChecker(
+		100,
+		func() ([]ActiveMatchedFile, bool) {
+			return []ActiveMatchedFile{{Path: logPath, TailFiles: true, StartModeKnown: true}}, true
+		},
+		func() []file.State { return nil },
+		func() (int64, bool) { return 1, true },
+	)
+	hasBacklog, known = checker()
+	assert.True(t, known)
+	assert.False(t, hasBacklog)
+	assert.False(t, newLimiter(checker).IsRecoveryActive())
+
+	// Scenario 5: Recursive glob **/*.log matching two nested subdirectories via real Manager + Registrar protection (P1-04 & T13).
+	recBase := filepath.Join(dir, "rec")
+	nestedDir := filepath.Join(recBase, "sub1", "sub2")
+	require.NoError(t, os.MkdirAll(nestedDir, 0o755))
+	deepLog := filepath.Join(nestedDir, "deep.log")
+	require.NoError(t, os.WriteFile(deepLog, make([]byte, 500), 0o600))
+	deepInfo, err := os.Stat(deepLog)
+	require.NoError(t, err)
+	deepState := file.NewState(deepInfo, deepLog, "log", nil, file.IdentifierInode)
+	deepState.Offset = 20
+	deepState.Finished = true
+	deepState.Id = deepState.ID()
+
+	recConfDir := filepath.Join(dir, "rec-conf")
+	require.NoError(t, os.MkdirAll(recConfDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(recConfDir, "rec.conf"), []byte(fmt.Sprintf(`local:
+  - dataid: 6101
+    paths:
+      - %s
+    tail_files: false
+`, filepath.Join(recBase, "**", "*.log"))), 0o600))
+	recBeatDone := make(chan struct{})
+	defer close(recBeatDone)
+	recMgr, err := NewManager(cfg.Config{
+		FileIdentifier: "inode",
+		SecConfigs:     []cfg.SecConfigItem{{Path: recConfDir, Pattern: "*.conf"}},
+	}, recBeatDone)
+	require.NoError(t, err)
+	require.NoError(t, recMgr.Start())
+	defer recMgr.Stop()
+
+	matchedRec, readyRec := recMgr.ActiveMatchedFiles()
+	require.True(t, readyRec)
+	require.Len(t, matchedRec, 1, "Manager.ActiveMatchedFiles must expand recursive **/*.log globs like Beats")
+	assert.Equal(t, filepath.Clean(deepLog), matchedRec[0].Path)
+
+	protectedRec, readyProt := recMgr.ProtectedStateIDs()
+	require.True(t, readyProt)
+	_, hasDeepProt := protectedRec[deepState.ID()]
+	assert.True(t, hasDeepProt, "T13: Manager.ProtectedStateIDs must include nested recursive **/*.log files")
+
+	recChecker := NewBacklogChecker(
+		100,
+		recMgr.ActiveMatchedFiles,
+		func() []file.State { return []file.State{deepState} },
+		func() (int64, bool) { return 1, true },
+	)
+	hasBacklog, known = recChecker()
+	assert.True(t, known)
+	assert.True(t, hasBacklog)
+	assert.True(t, newLimiter(recChecker).IsRecoveryActive())
+
+	// Scenario 6: Unknown start mode (StartModeKnown=false) without historical state -> conservative unknown -> limiter activates (T06/T18).
+	checker = NewBacklogChecker(
+		100,
+		func() ([]ActiveMatchedFile, bool) {
+			return []ActiveMatchedFile{{Path: logPath, StartModeKnown: false}}, true
+		},
+		func() []file.State { return nil },
+		func() (int64, bool) { return 1, true },
+	)
+	hasBacklog, known = checker()
+	assert.False(t, known)
+	assert.False(t, hasBacklog)
+	limUnknown := newLimiter(checker)
+	assert.True(t, limUnknown.IsRecoveryActive(), "unknown start mode on unseen file must conservatively activate recovery throttling")
+	require.NoError(t, limUnknown.Wait(nil, 512, nil, nil))
+	unknownWaitStart := time.Now()
+	require.NoError(t, limUnknown.Wait(nil, 256, nil, nil))
+	assert.GreaterOrEqual(t, time.Since(unknownWaitStart), 150*time.Millisecond)
+
+	// Verify T13 recursive file state survives Registrar GC cycles with original offset preserved.
+	storage.InitMemory()
+	deepExpired := deepState
+	deepExpired.TTL = 1 * time.Second
+	expiredAt := time.Now().Add(-time.Minute)
+	deepExpired.GraceUntil = &expiredAt
+	require.NoError(t, storage.Set("localtime", time.Now().Format(time.UnixDate), 0))
+	rawDeep, err := json.Marshal(deepExpired)
+	require.NoError(t, err)
+	require.NoError(t, storage.Set("state:"+deepExpired.ID(), string(rawDeep), 0))
+	recReg, err := registrar.New(cfg.Registry{FlushTimeout: 5 * time.Millisecond, GcFrequency: 2 * time.Millisecond, StateGrace: time.Second}, "inode")
+	require.NoError(t, err)
+	recReg.SetProtectedStateChecker(recMgr.ProtectedStateIDs)
+	require.NoError(t, recReg.Start())
+	time.Sleep(25 * time.Millisecond)
+	recReg.Stop()
+	storage.Close()
+	var preservedDeep file.State
+	for _, s := range recReg.GetStates() {
+		if s.ID() == deepState.ID() {
+			preservedDeep = s
+		}
+	}
+	assert.Equal(t, int64(20), preservedDeep.Offset, "T13: recursive nested file state must survive GC with offset=20")
 
 	// Non-ErrNotExist stat error (ENOTDIR) -> conservative unknown
 	notDirFile := filepath.Join(dir, "regular-file")
 	require.NoError(t, os.WriteFile(notDirFile, []byte("x"), 0o600))
 	checker = NewBacklogChecker(
 		100,
-		func() ([]string, bool) { return []string{filepath.Join(notDirFile, "child.log")}, true },
-		func() []file.State { return states },
+		func() ([]ActiveMatchedFile, bool) {
+			return []ActiveMatchedFile{{Path: filepath.Join(notDirFile, "child.log"), StartModeKnown: true}}, true
+		},
+		func() []file.State { return []file.State{realState} },
 		func() (int64, bool) { return 0, true },
 	)
 	hasBacklog, known = checker()
@@ -246,14 +409,14 @@ func TestReliableBacklogChecker(t *testing.T) {
 	assert.False(t, hasBacklog)
 
 	// Disk unread <= threshold but queue active > 64 -> backlog true
-	states[0].Offset = 480
-	checker = NewBacklogChecker(100, nil, func() []file.State { return states }, func() (int64, bool) { return 65, true })
+	realState.Offset = 480
+	checker = NewBacklogChecker(100, nil, func() []file.State { return []file.State{realState} }, func() (int64, bool) { return 65, true })
 	hasBacklog, known = checker()
 	assert.True(t, known)
 	assert.True(t, hasBacklog)
 
 	// Both low -> backlog false, known true
-	checker = NewBacklogChecker(100, nil, func() []file.State { return states }, func() (int64, bool) { return 10, true })
+	checker = NewBacklogChecker(100, nil, func() []file.State { return []file.State{realState} }, func() (int64, bool) { return 10, true })
 	hasBacklog, known = checker()
 	assert.True(t, known)
 	assert.False(t, hasBacklog)
@@ -1105,17 +1268,76 @@ bkunifylogbeat:
 	assert.Greater(t, rotPersisted, int64(0))
 }
 
-// TestReliableReloadInvalidRegexPreservesOldTask covers P1-02:
-// an invalid exclude_lines regex must be rejected BEFORE stopping the existing task,
-// keeping the active task collecting logs, and applying cleanly once repaired.
+// TestReliableReloadInvalidRegexPreservesOldTask covers P1-02 (T19):
+// invalid exclude_lines regex and Beats Input validation failures (max_bytes: 0) must be rejected
+// BEFORE stopping the old task; runtime new-task start failures must roll back via explicit association
+// and report any rollback failure cleanly. The surviving task must keep collecting newly appended lines
+// without requiring another reload, and repaired config must leave a single同源 task running.
 func TestReliableReloadInvalidRegexPreservesOldTask(t *testing.T) {
 	restoreReliable := outputgse.SetActiveReliableForTest(true)
 	defer restoreReliable()
 
+	type capturedEvent struct {
+		dataID int
+		body   string
+	}
+	var capMu sync.Mutex
+	var captured []capturedEvent
+	var totalPubEvents atomic.Int64
+	restorePub := task.SetEventPublisherForTest(func(ev libbeat.Event) bool {
+		totalPubEvents.Add(1)
+		if ev.Fields == nil {
+			return true
+		}
+		var dataID int
+		if v, ok := ev.Fields["dataid"]; ok {
+			switch n := v.(type) {
+			case int:
+				dataID = n
+			case int64:
+				dataID = int(n)
+			}
+		}
+		capMu.Lock()
+		captured = append(captured, capturedEvent{dataID: dataID, body: fmt.Sprint(ev.Fields)})
+		capMu.Unlock()
+		return true
+	})
+	defer restorePub()
+
+	waitCollected := func(wantDataID int, substr string) {
+		t.Helper()
+		ok := assert.Eventually(t, func() bool {
+			capMu.Lock()
+			defer capMu.Unlock()
+			for _, ev := range captured {
+				if ev.dataID == wantDataID && strings.Contains(ev.body, substr) {
+					return true
+				}
+			}
+			return false
+		}, 10*time.Second, 20*time.Millisecond)
+		if !ok {
+			capMu.Lock()
+			snapshot := append([]capturedEvent(nil), captured...)
+			capMu.Unlock()
+			t.Fatalf("expected event dataid=%d containing %q (totalPub=%d, captured=%+v)", wantDataID, substr, totalPubEvents.Load(), snapshot)
+		}
+	}
+
+	appendLine := func(path, line string) {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		require.NoError(t, err)
+		_, err = fmt.Fprintln(f, line)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+	}
+
 	confDir := t.TempDir()
 	logDir := t.TempDir()
 	logA := filepath.Join(logDir, "regex.log")
-	require.NoError(t, os.WriteFile(logA, []byte("initial-line\n"), 0o600))
+	appendLine(logA, "seq-init-001")
 
 	confA := filepath.Join(confDir, "a.conf")
 	require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
@@ -1124,6 +1346,9 @@ func TestReliableReloadInvalidRegexPreservesOldTask(t *testing.T) {
       - %s
     tail_files: false
     scan_frequency: 50ms
+    backoff: 50ms
+    max_backoff: 200ms
+    package_count: 1
 `, logA)), 0o600))
 
 	mainCfg := cfg.Config{
@@ -1145,14 +1370,18 @@ func TestReliableReloadInvalidRegexPreservesOldTask(t *testing.T) {
 	for _, tk := range mgr.tasks {
 		origTask = tk
 	}
+	waitCollected(6001, "seq-init-001")
 
-	// Update config with valid YAML but invalid regexp exclude_lines: ['[']
+	// Case A: Invalid regexp exclude_lines: ['['] -> rejected at precheck before stopping origTask.
 	require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
   - dataid: 6001
     paths:
       - %s
     tail_files: false
     scan_frequency: 50ms
+    backoff: 50ms
+    max_backoff: 200ms
+    package_count: 1
     exclude_lines: ['[']
 `, logA)), 0o600))
 
@@ -1162,9 +1391,35 @@ func TestReliableReloadInvalidRegexPreservesOldTask(t *testing.T) {
 	require.Len(t, mgr.tasks, 1, "old task must remain running after regex precheck failure")
 	assert.Same(t, origTask, mgr.tasks[origTask.Config.ID])
 
-	// Also cover startTask failure during apply: inject failing startTaskFunc and ensure ReloadRejected (never ReloadApplied).
-	mgr.startTaskFunc = func(*cfg.TaskConfig, []file.State) error {
-		return fmt.Errorf("injected start failure")
+	// Case B: Beats real Input validation failure max_bytes: 0 -> rejected BEFORE stopping origTask,
+	// and newly appended sequenced lines are collected without another reload.
+	require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
+  - dataid: 6001
+    paths:
+      - %s
+    tail_files: false
+    scan_frequency: 50ms
+    backoff: 50ms
+    max_backoff: 200ms
+    package_count: 1
+    max_bytes: 0
+`, logA)), 0o600))
+
+	res = mgr.ReloadWithSource(mainCfg, "sigusr1")
+	assert.Equal(t, ReloadRejected, res.Status)
+	assert.Contains(t, res.Reason, "max_bytes")
+	require.Len(t, mgr.tasks, 1, "old task must remain running after max_bytes=0 precheck failure")
+	assert.Same(t, origTask, mgr.tasks[origTask.Config.ID])
+	appendLine(logA, "seq-after-maxbytes0-002")
+	waitCollected(6001, "seq-after-maxbytes0-002")
+
+	// Case C: Injected start failure ONLY on new config (dataid 6002, new hashed Task ID) ->
+	// explicit old-to-new mapping must roll back 6001, return ReloadRejected, and continue collecting immediately.
+	mgr.startTaskFunc = func(tc *cfg.TaskConfig, states []file.State) error {
+		if tc != nil && tc.DataID == 6002 {
+			return fmt.Errorf("injected start failure for 6002")
+		}
+		return mgr.startTask(tc, states)
 	}
 	require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
   - dataid: 6002
@@ -1172,19 +1427,47 @@ func TestReliableReloadInvalidRegexPreservesOldTask(t *testing.T) {
       - %s
     tail_files: false
     scan_frequency: 50ms
+    backoff: 50ms
+    max_backoff: 200ms
+    package_count: 1
 `, logA)), 0o600))
 	res = mgr.ReloadWithSource(mainCfg, "sigusr1")
 	assert.Equal(t, ReloadRejected, res.Status)
-	assert.Contains(t, res.Reason, "injected start failure")
+	assert.Contains(t, res.Reason, "injected start failure for 6002")
+	mgr.tasksMu.RLock()
+	require.Len(t, mgr.tasks, 1, "rolled-back old task must remain active after new config start failure")
+	for _, tk := range mgr.tasks {
+		assert.Equal(t, 6001, tk.Config.DataID)
+	}
+	mgr.tasksMu.RUnlock()
+	appendLine(logA, "seq-after-rollback-003")
+	waitCollected(6001, "seq-after-rollback-003")
 
-	// Repair startTaskFunc and apply clean config -> single new task runs.
+	// Case D: Verify rollback failure itself is explicitly reported in Reason.
+	mgr.startTaskFunc = func(tc *cfg.TaskConfig, states []file.State) error {
+		if tc != nil && tc.DataID == 6002 {
+			return fmt.Errorf("injected start failure for 6002")
+		}
+		return fmt.Errorf("injected rollback failure for 6001")
+	}
+	res = mgr.ReloadWithSource(mainCfg, "sigusr1")
+	assert.Equal(t, ReloadRejected, res.Status)
+	assert.Contains(t, res.Reason, "injected start failure for 6002")
+	assert.Contains(t, res.Reason, "rollback")
+	assert.Contains(t, res.Reason, "injected rollback failure for 6001")
+
+	// Case E: Clear failure injection -> repaired config applies cleanly with a single同源 task (6002).
 	mgr.startTaskFunc = nil
 	res = mgr.ApplyPendingReload()
 	assert.Equal(t, ReloadApplied, res.Status)
+	mgr.tasksMu.RLock()
 	require.Len(t, mgr.tasks, 1)
 	for _, tk := range mgr.tasks {
 		assert.Equal(t, 6002, tk.Config.DataID)
 	}
+	mgr.tasksMu.RUnlock()
+	appendLine(logA, "seq-after-repair-004")
+	waitCollected(6002, "seq-after-repair-004")
 }
 
 // TestReliableRateLimitConfigAndTemplateSemantics covers P2-03:
@@ -1251,4 +1534,201 @@ func (w *syncWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.buf.Write(p)
+}
+
+// TestReliableStartupConcurrentRegistrarGCAndProtection covers P1-03 (T12/T13):
+// concurrent Registrar 1ms GC / 2ms flush during slow Manager.Start must have zero races,
+// defer state eviction while keeping ACK flushing active, preserve protected states across reopen,
+// and reclaim expired states once protection is released.
+func TestReliableStartupConcurrentRegistrarGCAndProtection(t *testing.T) {
+	restoreReliable := outputgse.SetActiveReliableForTest(true)
+	defer restoreReliable()
+
+	runScenario := func(t *testing.T, useBoltDB bool) {
+		t.Helper()
+		dir := t.TempDir()
+		confDir := filepath.Join(dir, "conf.d")
+		logDir := filepath.Join(dir, "logs")
+		require.NoError(t, os.MkdirAll(confDir, 0o755))
+		require.NoError(t, os.MkdirAll(logDir, 0o755))
+
+		protectedLog := filepath.Join(logDir, "protected.log")
+		unrelatedLog := filepath.Join(logDir, "unrelated.log")
+		require.NoError(t, os.WriteFile(protectedLog, []byte("p\n"), 0o600))
+		require.NoError(t, os.WriteFile(unrelatedLog, []byte("u\n"), 0o600))
+
+		protInfo, err := os.Stat(protectedLog)
+		require.NoError(t, err)
+		unrelatedInfo, err := os.Stat(unrelatedLog)
+		require.NoError(t, err)
+
+		expiredGrace := time.Now().Add(-time.Minute)
+		protState := file.NewState(protInfo, protectedLog, "log", nil, file.IdentifierInode)
+		protState.Offset = 123
+		protState.Finished = true
+		protState.TTL = time.Second
+		protState.GraceUntil = &expiredGrace
+		protState.Id = protState.ID()
+
+		unrelatedState := file.NewState(unrelatedInfo, unrelatedLog, "log", nil, file.IdentifierInode)
+		unrelatedState.Offset = 45
+		unrelatedState.Finished = true
+		unrelatedState.TTL = time.Second
+		unrelatedState.GraceUntil = &expiredGrace
+		unrelatedState.Id = unrelatedState.ID()
+
+		confA := filepath.Join(confDir, "a.conf")
+		require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
+  - dataid: 6201
+    paths:
+      - %s
+    tail_files: false
+    scan_frequency: 50ms
+`, protectedLog)), 0o600))
+
+		prevReg := Registrar
+		defer func() { Registrar = prevReg }()
+
+		dbPath := filepath.Join(dir, "registrar.db")
+		initStore := func() {
+			if useBoltDB {
+				require.NoError(t, storage.Init(dbPath, nil))
+			} else {
+				storage.InitMemory()
+			}
+		}
+		initStore()
+		defer func() { _ = storage.CloseWithError() }()
+
+		require.NoError(t, storage.Set("localtime", time.Now().Format(time.UnixDate), 0))
+		for _, st := range []file.State{protState, unrelatedState} {
+			raw, mErr := json.Marshal(st)
+			require.NoError(t, mErr)
+			require.NoError(t, storage.Set("state:"+st.ID(), string(raw), 0))
+		}
+
+		reg, err := registrar.New(cfg.Registry{
+			FlushTimeout: 2 * time.Millisecond,
+			GcFrequency:  time.Millisecond,
+			StateGrace:   time.Second,
+		}, file.IdentifierInode)
+		require.NoError(t, err)
+		Registrar = reg
+
+		mainCfg := cfg.Config{
+			FileIdentifier: file.IdentifierInode,
+			SecConfigs:     []cfg.SecConfigItem{{Path: confDir, Pattern: "*.conf"}},
+		}
+		beatDone := make(chan struct{})
+		defer close(beatDone)
+		mgr, err := NewManager(mainCfg, beatDone)
+		require.NoError(t, err)
+		defer mgr.Stop()
+
+		ackDuringStartup := protState
+		ackDuringStartup.Offset = 222
+		ackDuringStartup.Finished = false
+		ackDuringStartup.TTL = -1
+		ackDuringStartup.GraceUntil = nil
+
+		var midStartupCheckDone atomic.Bool
+		mgr.startTaskFunc = func(tc *cfg.TaskConfig, states []file.State) error {
+			// Span multiple 1ms GC & 2ms flush ticks while Manager writes m.tasks concurrently.
+			time.Sleep(25 * time.Millisecond)
+			if midStartupCheckDone.CompareAndSwap(false, true) {
+				// While Manager.started is still false, GC must defer even for unrelated expired states.
+				var protMid, unrelatedMid bool
+				for _, s := range reg.GetStates() {
+					switch s.ID() {
+					case protState.ID():
+						protMid = true
+					case unrelatedState.ID():
+						unrelatedMid = true
+					}
+				}
+				assert.True(t, protMid, "protected state must remain untouched during deferred startup GC")
+				assert.True(t, unrelatedMid, "GC must defer while Manager.Start is still initializing")
+			}
+			return mgr.startTask(tc, states)
+		}
+
+		// Register checker before Registrar.Start just like LogBeat.Run.
+		reg.SetProtectedStateChecker(mgr.ProtectedStateIDs)
+		require.NoError(t, reg.Start())
+
+		// Verify ACKs continue to be consumed and persisted even while startup GC is deferred.
+		reg.Channel <- []file.State{ackDuringStartup}
+		require.NoError(t, mgr.Start())
+
+		// Wait past startup for several GC + flush cycles after Manager.started becomes true.
+		require.Eventually(t, func() bool {
+			var protFound, unrelatedFound bool
+			for _, st := range reg.GetStates() {
+				switch st.ID() {
+				case protState.ID():
+					if st.Offset == 222 {
+						protFound = true
+					}
+				case unrelatedState.ID():
+					unrelatedFound = true
+				}
+			}
+			return protFound && !unrelatedFound
+		}, 3*time.Second, 10*time.Millisecond, "protected state must keep startup ACK and unrelated expired state must be reclaimed after startup")
+
+		if useBoltDB {
+			reg.Stop()
+			require.NoError(t, storage.CloseWithError())
+
+			// Reopen BoltDB to verify persisted integrity.
+			require.NoError(t, storage.Init(dbPath, nil))
+			reopenReg, err := registrar.New(cfg.Registry{
+				FlushTimeout: 2 * time.Millisecond,
+				GcFrequency:  time.Millisecond,
+				StateGrace:   time.Second,
+			}, file.IdentifierInode)
+			require.NoError(t, err)
+			Registrar = reopenReg
+			var reopenedOffset int64 = -1
+			for _, s := range reopenReg.GetStates() {
+				if s.ID() == protState.ID() {
+					reopenedOffset = s.Offset
+				}
+			}
+			assert.Equal(t, int64(222), reopenedOffset, "reopened BoltDB must retain protected offset=222")
+			_, unrelatedErr := storage.Get("state:" + unrelatedState.ID())
+			assert.Equal(t, storage.ErrNotFound, unrelatedErr, "unprotected expired state must be absent from BoltDB")
+
+			// Release protection via reload removing confA, then verify expired protected state is reclaimed.
+			reopenReg.SetProtectedStateChecker(mgr.ProtectedStateIDs)
+			require.NoError(t, reopenReg.Start())
+			defer reopenReg.Stop()
+
+			protExpired := ackDuringStartup
+			protExpired.Finished = true
+			protExpired.TTL = time.Second
+			protExpired.GraceUntil = &expiredGrace
+			reopenReg.MetadataChannel <- []file.State{protExpired}
+			time.Sleep(15 * time.Millisecond)
+
+			require.NoError(t, os.Remove(confA))
+			res := mgr.ReloadWithSource(mainCfg, "sigusr1")
+			assert.Equal(t, ReloadApplied, res.Status)
+
+			require.Eventually(t, func() bool {
+				_, getErr := storage.Get("state:" + protState.ID())
+				return getErr == storage.ErrNotFound
+			}, 3*time.Second, 10*time.Millisecond, "expired state must be reclaimed once task protection is removed")
+		} else {
+			reg.Stop()
+		}
+	}
+
+	t.Run("MemoryStorageSlowStartupNoRace", func(t *testing.T) {
+		runScenario(t, false)
+	})
+
+	t.Run("BoltDBSlowStartupAndReopenProtection", func(t *testing.T) {
+		runScenario(t, true)
+	})
 }
