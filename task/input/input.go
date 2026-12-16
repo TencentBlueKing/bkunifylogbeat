@@ -24,12 +24,15 @@ package input
 
 import (
 	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/beat"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/logp"
 	bkmonitoring "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/monitoring"
+	outputgse "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/output/gse"
 	"github.com/elastic/beats/filebeat/channel"
 	"github.com/elastic/beats/filebeat/input"
 	"github.com/elastic/beats/filebeat/input/file"
@@ -37,6 +40,7 @@ import (
 	"github.com/elastic/beats/libbeat/common"
 
 	"github.com/TencentBlueKing/bkunifylogbeat/config"
+	"github.com/TencentBlueKing/bkunifylogbeat/registrar"
 	"github.com/TencentBlueKing/bkunifylogbeat/task/base"
 	"github.com/TencentBlueKing/bkunifylogbeat/task/filter"
 	"github.com/TencentBlueKing/bkunifylogbeat/utils"
@@ -51,7 +55,30 @@ var (
 	// input 没有做处理，没有丢弃的可能，所以不上报这个指标
 	//inputDroppedTotal = bkmonitoring.NewInt("input_dropped_total")
 	inputHandledTotal = bkmonitoring.NewInt("input_handled_total")
+
+	publishInputBeatMu    sync.RWMutex
+	publishInputBeatEvent = beat.SendEvent
 )
+
+// SetStatePublisherForTest overrides beat.SendEvent for state-only input emission in tests.
+func SetStatePublisherForTest(fn func(beat.Event)) func() {
+	publishInputBeatMu.Lock()
+	prev := publishInputBeatEvent
+	if fn == nil {
+		publishInputBeatEvent = beat.SendEvent
+	} else {
+		publishInputBeatEvent = func(ev beat.Event) bool {
+			fn(ev)
+			return true
+		}
+	}
+	publishInputBeatMu.Unlock()
+	return func() {
+		publishInputBeatMu.Lock()
+		publishInputBeatEvent = prev
+		publishInputBeatMu.Unlock()
+	}
+}
 
 // ContainerStdoutFields container 标准输出字段
 type ContainerStdoutFields struct {
@@ -78,6 +105,9 @@ func GetInput(
 	}()
 
 	if ok {
+		if outputgse.IsReliableMode() {
+			return nil, fmt.Errorf("reliable mode forbids shared inputID %s across multiple tasks", taskCfg.InputID)
+		}
 		f, err := filter.GetFilters(taskCfg, taskNode)
 		if err != nil {
 			return nil, err
@@ -103,6 +133,9 @@ func NewInput(
 		Node:              base.NewEmptyNode(taskCfg.InputID),
 		IsContainerStd:    taskCfg.IsContainerStd,
 		IsCRIContainerStd: taskCfg.IsCRIContainerStd,
+		reliableMode:      outputgse.IsReliableMode(),
+		ownerTaskID:       taskCfg.ID,
+		beatDone:          beatDone,
 	}
 
 	f, err := filter.NewFilters(taskCfg, taskNode)
@@ -113,10 +146,22 @@ func NewInput(
 	in.AddTaskNode(f.Node, taskNode)
 	go in.Run()
 
-	// input.New 里会发送事件出来，需要先创建好后续的Output，再创建Input
+	// input.New 里会同步执行 loadStates 回放历史位点，期间标记 initializing 避免阻塞无缓冲业务链，
+	// 并在失败时完整回滚已创建的下游节点。
+	in.initializing.Store(true)
 	in.runner, err = input.New(
 		taskCfg.RawConfig, ConnectToTask(in), beatDone, states, nil)
+	in.initializing.Store(false)
 	if err != nil {
+		if taskNode != nil && taskNode.ParentNode != nil {
+			taskNode.ParentNode.RemoveOutput(taskNode.Node)
+			taskNode.ParentNode.RemoveTaskNode(taskNode.Node, taskNode)
+		} else {
+			in.CloseOnce.Do(func() {
+				close(in.End)
+				in.WaitUntilGameOver()
+			})
+		}
 		return nil, err
 	}
 	// Runner 创建后才有进程内唯一 AdaptiveScanID，元数据必须以该实例 ID 注册。
@@ -133,11 +178,13 @@ func NewInput(
 
 // RemoveInput : 移除全局缓存
 func RemoveInput(id string) {
-	logp.L.Infof("remove input(%s) in global inputMaps", id)
 	mtx.Lock()
 	defer mtx.Unlock()
-	delete(inputMaps, id)
-	numOfInputTotal.Add(-1)
+	if _, ok := inputMaps[id]; ok {
+		logp.L.Infof("remove input(%s) in global inputMaps", id)
+		delete(inputMaps, id)
+		numOfInputTotal.Add(-1)
+	}
 }
 
 type Input struct {
@@ -145,6 +192,11 @@ type Input struct {
 
 	IsContainerStd    bool
 	IsCRIContainerStd bool
+
+	reliableMode bool
+	ownerTaskID  string
+	initializing atomic.Bool
+	beatDone     chan struct{}
 
 	runner   *input.Runner
 	runOnce  sync.Once
@@ -267,25 +319,31 @@ func (in *Input) Run() {
 			base.CrawlerReceived.Add(1)
 
 			data := e.(*util.Data)
-			if data.Event.Fields != nil {
-				for _, out := range in.GetOuts() {
-					select {
-					case <-in.End:
-						return
-					case out <- data:
+			stateOnly := base.IsStateOnlyEvent(data)
+			if stateOnly {
+				base.CrawlerState.Add(1)
+				in.ForEachTaskNode(func(tNode *base.TaskNode) {
+					tNode.CrawlerState.Add(1)
+				})
+				if !in.reliableMode {
+					// 非可靠模式下保持原有旁路行为。
+					in.sendState(data)
+					continue
+				}
+			}
+
+			for _, out := range in.GetOuts() {
+				select {
+				case <-in.End:
+					return
+				case out <- data:
+					if !stateOnly {
 						inputHandledTotal.Add(1)
 						in.ForEachTaskNode(func(tNode *base.TaskNode) {
 							tNode.CrawlerReceived.Add(int64(data.Event.Count()))
 						})
 					}
 				}
-			} else {
-				// 采集进度类事件
-				in.sendState(data)
-				base.CrawlerState.Add(1)
-				in.ForEachTaskNode(func(tNode *base.TaskNode) {
-					tNode.CrawlerState.Add(1)
-				})
 			}
 		}
 	}
@@ -362,6 +420,28 @@ func (in *Input) OnEvent(data *util.Data) bool {
 	default:
 	}
 
+	if in.initializing.Load() {
+		if in.beatDone != nil {
+			select {
+			case <-in.beatDone:
+				return false
+			default:
+			}
+		}
+		if in.reliableMode && base.IsStateOnlyEvent(data) {
+			in.sendMetadataState(data)
+			base.CrawlerState.Add(1)
+			return true
+		}
+	}
+
+	if in.reliableMode && !in.initializing.Load() {
+		state := data.GetState()
+		if fileID := state.ID(); fileID != "" && !ClaimFileOwnership(fileID, in.ownerTaskID) {
+			return false
+		}
+	}
+
 	select {
 	case <-in.End:
 		return in.sendFinalState(data)
@@ -372,15 +452,26 @@ func (in *Input) OnEvent(data *util.Data) bool {
 }
 
 func (in *Input) sendFinalState(data *util.Data) bool {
-	if data.Event.Fields != nil {
+	if !base.IsStateOnlyEvent(data) {
 		return false
 	}
 
 	// Task removal closes End before the asynchronous runner.Stop executes.
 	// Forward the final state directly so Input.Stop can persist TTL/GraceUntil.
-	in.sendState(data)
+	if in.reliableMode {
+		in.sendMetadataState(data)
+	} else {
+		in.sendState(data)
+	}
 	base.CrawlerState.Add(1)
 	return true
+}
+
+func emitInputBeatEvent(event beat.Event) {
+	publishInputBeatMu.RLock()
+	fn := publishInputBeatEvent
+	publishInputBeatMu.RUnlock()
+	fn(event)
 }
 
 func (in *Input) sendState(data *util.Data) {
@@ -392,5 +483,17 @@ func (in *Input) sendState(data *util.Data) {
 		in.stateSender(event)
 		return
 	}
-	beat.SendEvent(event)
+	emitInputBeatEvent(event)
+}
+
+func (in *Input) sendMetadataState(data *util.Data) {
+	event := beat.Event{
+		Fields:  nil,
+		Private: registrar.MetadataOnlyState{State: data.GetState()},
+	}
+	if in.stateSender != nil {
+		in.stateSender(event)
+		return
+	}
+	emitInputBeatEvent(event)
 }

@@ -23,34 +23,160 @@
 package beater
 
 import (
+	"sync"
+	"sync/atomic"
+	"time"
+
 	libgsebeat "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/beat"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/logp"
 	"github.com/elastic/beats/filebeat/input/file"
+
+	"github.com/TencentBlueKing/bkunifylogbeat/registrar"
 )
 
-// AckEvents 用于处理libeat发送事件后的回调，确保事件至少发送一次
+type ackGate struct {
+	mu       sync.RWMutex
+	closed   bool
+	wg       sync.WaitGroup
+	inFlight atomic.Int64
+	stopping chan struct{}
+	stopOnce sync.Once
+}
+
+func newAckGate() *ackGate {
+	return &ackGate{
+		stopping: make(chan struct{}),
+	}
+}
+
+var (
+	ackGateMu     sync.RWMutex
+	globalAckGate = newAckGate()
+)
+
+// ResetAckGate 为新一轮运行实例重置全局 ACK 栅栏。
+func ResetAckGate() {
+	ackGateMu.Lock()
+	globalAckGate = newAckGate()
+	ackGateMu.Unlock()
+}
+
+func currentAckGate() *ackGate {
+	ackGateMu.RLock()
+	g := globalAckGate
+	ackGateMu.RUnlock()
+	return g
+}
+
+// BeginAckShutdown 停机 Stage 3：关闭新 ACK 接收入口，并在预算内等待已在途执行的 AckEvents 完成；
+// 若预算到期，则通过 stopping 通道打断阻塞写 Registrar 的迟到回调，返回未完成计数。
+func BeginAckShutdown(budget time.Duration) int64 {
+	gate := currentAckGate()
+	if gate == nil {
+		return 0
+	}
+
+	// 短窗口让紧随 Output.Publish(ACK) 刚触发的 memqueue 回调有机会先入闸。
+	if gate.inFlight.Load() > 0 && budget > 0 {
+		settle := 50 * time.Millisecond
+		if budget < settle {
+			settle = budget
+		}
+		time.Sleep(settle)
+		budget -= settle
+	}
+
+	gate.mu.Lock()
+	gate.closed = true
+	stopping := gate.stopping
+	gate.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		gate.wg.Wait()
+		close(done)
+	}()
+
+	if budget <= 0 {
+		budget = time.Millisecond
+	}
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		return 0
+	case <-timer.C:
+		gate.stopOnce.Do(func() {
+			close(stopping)
+		})
+		return gate.inFlight.Load()
+	}
+}
+
+// AckEvents 用于处理libbeat发送事件后的回调，确保事件至少发送一次
 func AckEvents(data []interface{}) {
+	gate := currentAckGate()
+	var stopping <-chan struct{}
+	if gate != nil {
+		gate.mu.RLock()
+		if gate.closed {
+			gate.mu.RUnlock()
+			return
+		}
+		gate.wg.Add(1)
+		gate.inFlight.Add(1)
+		stopping = gate.stopping
+		gate.mu.RUnlock()
+		defer func() {
+			gate.inFlight.Add(-1)
+			gate.wg.Done()
+		}()
+	}
 
 	stateless := 0
 	states := make([]file.State, 0, len(data))
+	metaStates := make([]file.State, 0)
 	for _, datum := range data {
 		if datum == nil {
 			stateless++
 			continue
 		}
 
-		st, ok := datum.(file.State)
-		if !ok {
+		switch v := datum.(type) {
+		case file.State:
+			states = append(states, v)
+		case registrar.MetadataOnlyState:
+			metaStates = append(metaStates, v.State)
+		case *registrar.MetadataOnlyState:
+			if v != nil {
+				metaStates = append(metaStates, v.State)
+			} else {
+				stateless++
+			}
+		default:
 			stateless++
-			continue
 		}
+	}
 
-		states = append(states, st)
+	reg := Registrar
+	if len(metaStates) > 0 && reg != nil {
+		select {
+		case reg.MetadataChannel <- metaStates:
+		case <-stopping:
+			return
+		}
 	}
 
 	if len(states) > 0 {
 		logp.L.Debugw("stateful ack", "count", len(states))
-		Registrar.Channel <- states
+		if reg != nil {
+			select {
+			case reg.Channel <- states:
+			case <-stopping:
+				return
+			}
+		}
 	}
 
 	if stateless > 0 {

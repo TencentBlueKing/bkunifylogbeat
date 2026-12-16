@@ -39,6 +39,8 @@ import (
 	"github.com/TencentBlueKing/bkunifylogbeat/task/input"
 )
 
+var publishBeatEvent = beat.SendEvent
+
 // Task 采集任务具体实现，负责filebeat采集事件处理、过滤、打包，并发送到采集框架
 type Task struct {
 	*base.TaskNode
@@ -87,21 +89,32 @@ func NewTask(config *cfg.TaskConfig, beatDone chan struct{}, lastStates []file.S
 		beatDone: beatDone,
 	}
 
-	var err error
-	task.input, err = input.GetInput(task.Config, task.TaskNode, beatDone, lastStates)
-	if err != nil {
-		return nil, fmt.Errorf("[%s] error while get input: %s", task.ID, err)
-	}
-	logp.L.Infof("init task finish. task Map is: %v", task.Node)
-
 	if task.Config.Output.Name() != "" {
-		err = bkpipe_multi.RegisterTaskOutput(task.Config.ID, task.Config.Output)
+		err := bkpipe_multi.RegisterTaskOutput(task.Config.ID, task.Config.Output)
 		if err != nil {
 			return nil, fmt.Errorf("[%s] error while register output: %s", task.ID, err)
 		}
 	}
-	// 开启输出监听，持续监听数据输入
+	// 先就绪下游消费者 Task.Run，再初始化 Input（避免 loadStates 回放阻塞无缓冲通道）。
 	go task.Run()
+
+	var err error
+	task.input, err = input.GetInput(task.Config, task.TaskNode, beatDone, lastStates)
+	if err != nil {
+		if task.ParentNode != nil {
+			task.ParentNode.RemoveOutput(task.Node)
+			task.ParentNode.RemoveTaskNode(task.Node, task.TaskNode)
+		}
+		if task.Config.Output.Name() != "" {
+			bkpipe_multi.DeregisterTaskOutput(task.Config.ID)
+		}
+		task.CloseOnce.Do(func() {
+			close(task.End)
+			task.WaitUntilGameOver()
+		})
+		return nil, fmt.Errorf("[%s] error while get input: %s", task.ID, err)
+	}
+	logp.L.Infof("init task finish. task Map is: %v", task.Node)
 
 	return task, nil
 }
@@ -157,7 +170,7 @@ func (task *Task) Run() {
 			base.CrawlerPackageSendTotal.Add(1)
 			beatEvent := event.(beat.Event)
 			beatEvent = bkpipe_multi.SetEventTaskID(beatEvent, task.Config.ID)
-			beat.SendEvent(beatEvent)
+			publishBeatEvent(beatEvent)
 		}
 	}
 }
@@ -187,6 +200,7 @@ func (task *Task) Stop() error {
 		close(task.End)
 		task.WaitUntilGameOver() // 这里需要等待，确保全局共享变量已经完整清除相关节点
 	})
+	input.ReleaseTaskFileOwnership(task.Config.ID)
 	return nil
 }
 

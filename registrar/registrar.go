@@ -42,14 +42,21 @@ import (
 )
 
 const (
-	registrarKey    = "registrar"
-	timeKey         = "localtime"
-	stateNanosecond = 1
-	stateNotManage  = -2
-	stateKeyPrefix  = "state:"
+	registrarKey        = "registrar"
+	timeKey             = "localtime"
+	stateNanosecond     = 1
+	stateNotManage      = -2
+	stateKeyPrefix      = "state:"
+	registrarChanCap    = 64
 
 	stateGraceMigrationDeadlineKey = "state_grace_migration_deadline:v1"
 )
+
+// MetadataOnlyState 标记仅同步元数据的状态事件（用于构造期回放与任务移除 sendFinalState）。
+// 若 Registrar 已存在同文件状态，必须保留原有 Offset 不向前推进。
+type MetadataOnlyState struct {
+	State file.State
+}
 
 var (
 	registrarFlushed      = bkmonitoring.NewInt("registrar_flushed")
@@ -59,9 +66,10 @@ var (
 
 // Registrar: 采集进度管理
 type Registrar struct {
-	Channel chan []file.State
-	done    chan struct{}
-	wg      sync.WaitGroup
+	Channel         chan []file.State
+	MetadataChannel chan []file.State
+	done            chan struct{}
+	wg              sync.WaitGroup
 
 	states       *file.States // Map with all file paths inside and the corresponding state
 	gcRequired   bool         // gcRequired is set if registry state needs to be gc'ed before the next write
@@ -72,8 +80,9 @@ type Registrar struct {
 
 	fileIdentifier string
 
-	stateGrace time.Duration
-	now        func() time.Time
+	stateGrace            time.Duration
+	now                   func() time.Time
+	protectedStateChecker func() map[string]struct{}
 }
 
 // New creates a new Registrar instance, updating the registry file on
@@ -83,10 +92,11 @@ func New(config cfg.Registry, fileIdentifier string) (*Registrar, error) {
 		done: make(chan struct{}),
 		wg:   sync.WaitGroup{},
 
-		states:       file.NewStates(),
-		Channel:      make(chan []file.State, 1),
-		flushTimeout: config.FlushTimeout,
-		gcFrequency:  config.GcFrequency,
+		states:          file.NewStates(),
+		Channel:         make(chan []file.State, registrarChanCap),
+		MetadataChannel: make(chan []file.State, registrarChanCap),
+		flushTimeout:    config.FlushTimeout,
+		gcFrequency:     config.GcFrequency,
 
 		stateIDCache: make(map[string]struct{}),
 
@@ -221,6 +231,11 @@ func (r *Registrar) Stop() {
 	r.wg.Wait()
 }
 
+// SetProtectedStateChecker 注册受保护文件身份集合回调，防止可靠模式下仍在任务匹配或延迟重载中的状态被 gcStates 误清理。
+func (r *Registrar) SetProtectedStateChecker(fn func() map[string]struct{}) {
+	r.protectedStateChecker = fn
+}
+
 func (r *Registrar) run() {
 	logp.L.Debug("registrar", "Starting Registrar")
 	// Writes registry on shutdown
@@ -237,15 +252,48 @@ func (r *Registrar) run() {
 	for {
 		select {
 		case <-r.done:
+			r.drainChannels()
 			logp.L.Info("Ending Registrar")
 			return
 		case <-flushTicker.C:
 			r.flushRegistry()
 		case <-gcTicker.C:
 			r.gcRequired = true
+		case states := <-r.MetadataChannel:
+			r.onMetadataEvents(states)
 		case states := <-r.Channel:
 			r.onEvents(states)
 		}
+	}
+}
+
+func (r *Registrar) drainChannels() {
+	for {
+		select {
+		case states := <-r.MetadataChannel:
+			r.onMetadataEvents(states)
+		case states := <-r.Channel:
+			r.onEvents(states)
+		default:
+			return
+		}
+	}
+}
+
+func (r *Registrar) onMetadataEvents(states []file.State) {
+	logp.L.Debugf("registrar metadata state updates processed. Count: %d", len(states))
+
+	ts := time.Now()
+	for _, s := range states {
+		if prev := r.states.FindPrevious(s); !prev.IsEmpty() {
+			s.Offset = prev.Offset
+		}
+		if s.Type == wineventlog.WinLogFileStateType {
+			r.states.UpdateWithTs(s, s.Timestamp)
+		} else {
+			r.states.UpdateWithTs(s, ts)
+		}
+		r.addStateIDCache(s.ID())
 	}
 }
 
@@ -436,8 +484,16 @@ func (r *Registrar) gcStates() {
 		return
 	}
 
+	var protected map[string]struct{}
+	if r.protectedStateChecker != nil {
+		protected = r.protectedStateChecker()
+	}
+
 	now := r.currentTime()
 	for _, state := range states {
+		if _, isProtected := protected[state.ID()]; isProtected {
+			continue
+		}
 		if state.TTL == stateNotManage {
 			if state.GraceUntil != nil && now.Before(*state.GraceUntil) {
 				continue

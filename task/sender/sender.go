@@ -31,6 +31,7 @@ import (
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/logp"
 	bkmonitoring "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/monitoring"
 	"github.com/elastic/beats/filebeat/util"
+	commonfile "github.com/elastic/beats/libbeat/common/file"
 
 	"github.com/TencentBlueKing/bkunifylogbeat/config"
 	"github.com/TencentBlueKing/bkunifylogbeat/task/base"
@@ -231,20 +232,26 @@ func (send *Sender) String() string {
 }
 
 func (send *Sender) cacheSend(event *util.Data) error {
-	source := event.GetState().Source
+	state := event.GetState()
+	cacheKey := state.Source
+	if state.FileStateOS != (commonfile.StateOS{}) {
+		if id := state.ID(); id != "" {
+			cacheKey = id
+		}
+	}
 
 	if !send.sendConfig.CanPackage {
 		send.send([]*util.Data{event})
 		return nil
 	}
 
-	buffer, exist := send.cache[source]
-	// 特殊事件直接发送
-	if event.Event.Fields == nil {
-		if exist {
+	buffer, exist := send.cache[cacheKey]
+	// 特殊事件直接发送，确保之前积攒在缓存中的同文件业务行先一起打包刷出
+	if base.IsStateOnlyEvent(event) {
+		if exist && len(buffer) > 0 {
 			buffer = append(buffer, event)
 			send.send(buffer)
-			send.cache[source] = []*util.Data{}
+			send.cache[cacheKey] = []*util.Data{}
 			return nil
 		}
 		send.send([]*util.Data{event})
@@ -253,21 +260,21 @@ func (send *Sender) cacheSend(event *util.Data) error {
 
 	//正常事件处理
 	if exist {
-		send.cache[source] = append(buffer, event)
+		send.cache[cacheKey] = append(buffer, event)
 	} else {
-		send.cache[source] = []*util.Data{event}
+		send.cache[cacheKey] = []*util.Data{event}
 	}
 
 	totalCount := 0
-	for _, evt := range send.cache[source] {
+	for _, evt := range send.cache[cacheKey] {
 		totalCount += evt.Event.Count()
 	}
 
 	// if msg count reach max count, clear cache
 	if totalCount >= send.sendConfig.PackageCount {
-		send.send(send.cache[source])
+		send.send(send.cache[cacheKey])
 		// clear cache
-		send.cache[source] = []*util.Data{}
+		send.cache[cacheKey] = []*util.Data{}
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ max_procs: {{ extra_vars.max_procs | default(1, true) }}
 {%- else %}
 max_procs: 1
 {%- endif %}
+# Note: modifying output.bkpipe_multi (reliable_mode / rate_limit / startup_wait_agent) requires restarting the plugin process (SIGUSR1 reload only updates task configs).
 output.bkpipe_multi:
   endpoint: {{ plugin_path.endpoint }}
 {%- if nodeman is defined %}
@@ -12,6 +13,30 @@ output.bkpipe_multi:
   hostip: {{ cmdb_instance.host.bk_host_innerip }}
 {%- endif %}
   cloudid: {{ cmdb_instance.host.bk_cloud_id[0].id if cmdb_instance.host.bk_cloud_id is iterable and cmdb_instance.host.bk_cloud_id is not string else cmdb_instance.host.bk_cloud_id }}
+{%- if extra_vars is defined and extra_vars.gse_reliable_mode is defined %}
+  reliable_mode: {{ extra_vars.gse_reliable_mode | lower }}
+{%- else %}
+  reliable_mode: false
+{%- endif %}
+{%- if extra_vars is defined and extra_vars.gse_startup_wait_agent is defined %}
+  startup_wait_agent: {{ extra_vars.gse_startup_wait_agent | lower }}
+{%- endif %}
+{%- if extra_vars is defined and extra_vars.gse_retrymaxinterval is defined %}
+  retrymaxinterval: "{{ extra_vars.gse_retrymaxinterval }}"
+{%- endif %}
+{%- if extra_vars is defined and extra_vars.gse_dialtimeout is defined %}
+  dialtimeout: "{{ extra_vars.gse_dialtimeout }}"
+{%- endif %}
+{%- if extra_vars is defined and extra_vars.gse_reliable_mode is defined and extra_vars.gse_reliable_mode %}
+  rate_limit:
+    bytes_per_sec: {{ extra_vars.gse_bytes_per_sec | default(0, true) }}
+    recovery_bytes_per_sec: {{ extra_vars.gse_recovery_bytes_per_sec | default(2097152, true) }}
+    burst_bytes: {{ extra_vars.gse_burst_bytes | default(2097152, true) }}
+    qps: {{ extra_vars.gse_qps | default(0, true) }}
+    recovery_exit_idle_window: "{{ extra_vars.gse_recovery_exit_idle_window | default('30s', true) }}"
+    recovery_backlog_threshold_bytes: {{ extra_vars.gse_recovery_backlog_threshold_bytes | default(10485760, true) }}
+    recovery_max_duration: "{{ extra_vars.gse_recovery_max_duration | default('10m', true) }}"
+{%- endif %}
 
 path.logs: {{ plugin_path.log_path }}
 path.data: {{ plugin_path.data_path }}
