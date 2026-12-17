@@ -38,6 +38,7 @@ import (
 	"github.com/elastic/beats/filebeat/input/file"
 	"github.com/elastic/beats/filebeat/util"
 	"github.com/elastic/beats/libbeat/common"
+	commonfile "github.com/elastic/beats/libbeat/common/file"
 
 	"github.com/TencentBlueKing/bkunifylogbeat/config"
 	"github.com/TencentBlueKing/bkunifylogbeat/registrar"
@@ -435,10 +436,12 @@ func (in *Input) OnEvent(data *util.Data) bool {
 		}
 	}
 
-	if in.reliableMode && !in.initializing.Load() {
+	if in.reliableMode && !in.initializing.Load() && data.HasState() {
 		state := data.GetState()
-		if fileID := state.ID(); fileID != "" && !ClaimFileOwnership(fileID, in.ownerTaskID) {
-			return false
+		if state.FileStateOS != (commonfile.StateOS{}) || (state.FileIdentifier == file.IdentifierPath && state.Source != "") {
+			if fileID := state.ID(); fileID != "" && !ClaimFileOwnership(fileID, in.ownerTaskID) {
+				return false
+			}
 		}
 	}
 

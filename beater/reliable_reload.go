@@ -51,11 +51,29 @@ type ReloadResult struct {
 }
 
 type reloadSnapshot struct {
-	version  uint64
-	config   cfg.Config
-	tasks    map[string]*cfg.TaskConfig
-	source   string
-	deadline time.Time
+	version            uint64
+	config             cfg.Config
+	tasks              map[string]*cfg.TaskConfig
+	source             string
+	deadline           time.Time
+	waitingForStop     bool
+	replacedOldByNewID map[string][]*cfg.TaskConfig
+}
+
+func cloneReplacedOldMap(src map[string][]*cfg.TaskConfig) map[string][]*cfg.TaskConfig {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string][]*cfg.TaskConfig, len(src))
+	for k, cfgs := range src {
+		if len(cfgs) == 0 {
+			continue
+		}
+		copied := make([]*cfg.TaskConfig, len(cfgs))
+		copy(copied, cfgs)
+		dst[k] = copied
+	}
+	return dst
 }
 
 type stoppingTask struct {
@@ -260,11 +278,12 @@ func (m *Manager) applyPendingReloadLocked() ReloadResult {
 		budget = defaultReliableReloadBudget
 	}
 	snap := &reloadSnapshot{
-		version:  m.pendingSnapshot.version,
-		config:   m.pendingSnapshot.config,
-		tasks:    m.pendingSnapshot.tasks,
-		source:   "deferred_apply",
-		deadline: startAt.Add(budget),
+		version:            m.pendingSnapshot.version,
+		config:             m.pendingSnapshot.config,
+		tasks:              m.pendingSnapshot.tasks,
+		source:             "deferred_apply",
+		deadline:           startAt.Add(budget),
+		replacedOldByNewID: cloneReplacedOldMap(m.pendingSnapshot.replacedOldByNewID),
 	}
 	res := m.reconcileSnapshotLocked(snap, startAt)
 	m.lastReloadResult = res
@@ -272,13 +291,23 @@ func (m *Manager) applyPendingReloadLocked() ReloadResult {
 }
 
 func mapReplacedOldTasks(removeTasks map[string]*task.Task, addTasks map[string]*cfg.TaskConfig) map[string][]*cfg.TaskConfig {
+	oldCfgs := make(map[string]*cfg.TaskConfig, len(removeTasks))
+	for id, t := range removeTasks {
+		if t != nil && t.Config != nil {
+			oldCfgs[id] = t.Config
+		}
+	}
+	return mapReplacedOldConfigs(oldCfgs, addTasks)
+}
+
+func mapReplacedOldConfigs(oldCfgs map[string]*cfg.TaskConfig, addTasks map[string]*cfg.TaskConfig) map[string][]*cfg.TaskConfig {
 	result := make(map[string][]*cfg.TaskConfig)
-	if len(removeTasks) == 0 || len(addTasks) == 0 {
+	if len(oldCfgs) == 0 || len(addTasks) == 0 {
 		return result
 	}
 
-	oldIDs := make([]string, 0, len(removeTasks))
-	for id := range removeTasks {
+	oldIDs := make([]string, 0, len(oldCfgs))
+	for id := range oldCfgs {
 		oldIDs = append(oldIDs, id)
 	}
 	sort.Strings(oldIDs)
@@ -295,20 +324,20 @@ func mapReplacedOldTasks(removeTasks map[string]*task.Task, addTasks map[string]
 	// Pass 1: associate by path overlap (physical log stream replacement),
 	// so config index shifts or secondary file renames still pair cleanly.
 	for _, oldID := range oldIDs {
-		t := removeTasks[oldID]
-		if t == nil || t.Config == nil {
+		oldCfg := oldCfgs[oldID]
+		if oldCfg == nil {
 			continue
 		}
 		var matches []string
 		for _, newID := range newIDs {
-			if tasksMayOverlap(t.Config, addTasks[newID]) {
+			if tasksMayOverlap(oldCfg, addTasks[newID]) {
 				matches = append(matches, newID)
 			}
 		}
 		if len(matches) > 0 {
 			claimedOld[oldID] = true
 			for _, newID := range matches {
-				result[newID] = append(result[newID], t.Config)
+				result[newID] = append(result[newID], oldCfg)
 				claimedNew[newID] = true
 			}
 		}
@@ -336,16 +365,16 @@ func mapReplacedOldTasks(removeTasks map[string]*task.Task, addTasks map[string]
 		if claimedOld[oldID] {
 			continue
 		}
-		t := removeTasks[oldID]
-		if t == nil || t.Config == nil || t.Config.SourceSlot == "" {
+		oldCfg := oldCfgs[oldID]
+		if oldCfg == nil || oldCfg.SourceSlot == "" {
 			continue
 		}
-		slot := t.Config.SourceSlot
+		slot := oldCfg.SourceSlot
 		if ambiguousSlots[slot] {
 			continue
 		}
 		if newID, ok := slotToNewID[slot]; ok {
-			result[newID] = append(result[newID], t.Config)
+			result[newID] = append(result[newID], oldCfg)
 			claimedOld[oldID] = true
 		}
 	}
@@ -358,7 +387,9 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 	addTasks := make(map[string]*cfg.TaskConfig)
 
 	m.tasksMu.RLock()
+	activeTaskIDs := make(map[string]struct{}, len(m.tasks))
 	for taskID, taskInst := range m.tasks {
+		activeTaskIDs[taskID] = struct{}{}
 		if newCfg, ok := snap.tasks[taskID]; ok {
 			if taskInst.Config != nil && taskInst.Config.Same(newCfg) {
 				reloadTasks[taskID] = newCfg
@@ -379,10 +410,54 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 	stoppingCount := len(m.stoppingTasks)
 	m.tasksMu.RUnlock()
 
-	replacedOldByNewID := mapReplacedOldTasks(removeTasks, addTasks)
+	oldCfgs := make(map[string]*cfg.TaskConfig, len(removeTasks))
+	for id, t := range removeTasks {
+		if t != nil && t.Config != nil {
+			oldCfgs[id] = t.Config
+		}
+	}
+	// 延迟重载或覆盖待应用快照时，m.tasks 中已无原任务；从 pendingSnapshot 延续未启动新任务对应的原任务配置，
+	// 确保后续无论原样重放还是再改配，新任务启动失败仍可回滚最初被替换的任务。
+	if m.pendingSnapshot != nil && len(m.pendingSnapshot.replacedOldByNewID) > 0 {
+		for newID, oldList := range m.pendingSnapshot.replacedOldByNewID {
+			if _, active := activeTaskIDs[newID]; active {
+				if _, removing := removeTasks[newID]; !removing {
+					continue
+				}
+			}
+			for _, oc := range oldList {
+				if oc == nil || oc.ID == "" {
+					continue
+				}
+				if _, active := activeTaskIDs[oc.ID]; active {
+					continue
+				}
+				if _, exists := oldCfgs[oc.ID]; !exists {
+					oldCfgs[oc.ID] = oc
+				}
+			}
+		}
+	}
+
+	replacedOldByNewID := mapReplacedOldConfigs(oldCfgs, addTasks)
+	for id := range addTasks {
+		if len(replacedOldByNewID[id]) == 0 && len(snap.replacedOldByNewID[id]) > 0 {
+			for _, oc := range snap.replacedOldByNewID[id] {
+				if oc == nil {
+					continue
+				}
+				if _, active := activeTaskIDs[oc.ID]; active {
+					continue
+				}
+				replacedOldByNewID[id] = append(replacedOldByNewID[id], oc)
+			}
+		}
+	}
+	snap.replacedOldByNewID = cloneReplacedOldMap(replacedOldByNewID)
 
 	blocked := m.isOutputBlocked != nil && m.isOutputBlocked()
 	if (len(removeTasks) > 0 || stoppingCount > 0) && blocked {
+		snap.waitingForStop = false
 		m.pendingSnapshot = snap
 		managerReloadDeferred.Set(1)
 		res := ReloadResult{
@@ -430,9 +505,16 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 		}
 		m.tasksMu.Unlock()
 
+		stopTaskFn := m.stopTaskFunc
 		for _, st := range currentStopping {
 			go func(entry *stoppingTask) {
-				if err := entry.task.Stop(); err != nil {
+				var err error
+				if stopTaskFn != nil {
+					err = stopTaskFn(entry.task)
+				} else {
+					err = entry.task.Stop()
+				}
+				if err != nil {
 					logp.L.Errorf("stop task fail, taskID=>%s, err=>%v", entry.id, err)
 					taskError.Add(1)
 				}
@@ -540,6 +622,7 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 
 	if len(startErrors) > 0 {
 		managerReloadRejectedTotal.Add(1)
+		snap.waitingForStop = false
 		m.pendingSnapshot = snap
 		managerReloadDeferred.Set(1)
 		res := ReloadResult{
@@ -561,6 +644,7 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 	m.tasksMu.RUnlock()
 
 	if remainingStopping > 0 || deferredByStopping {
+		snap.waitingForStop = true
 		m.pendingSnapshot = snap
 		managerReloadDeferred.Set(1)
 		res := ReloadResult{
@@ -650,7 +734,7 @@ func (m *Manager) onStoppingTaskExited(entry *stoppingTask) {
 		delete(m.stoppingTasks, entry.id)
 	}
 	m.tasksMu.Unlock()
-	if m.stopped.Load() || m.pendingSnapshot == nil || m.lastReloadResult.Status != ReloadDeferredStopping {
+	if m.stopped.Load() || m.pendingSnapshot == nil || !m.pendingSnapshot.waitingForStop {
 		return
 	}
 	if m.isOutputBlocked != nil && m.isOutputBlocked() {

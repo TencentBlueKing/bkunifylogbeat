@@ -49,6 +49,7 @@ import (
 	cfg "github.com/TencentBlueKing/bkunifylogbeat/config"
 	"github.com/TencentBlueKing/bkunifylogbeat/registrar"
 	"github.com/TencentBlueKing/bkunifylogbeat/task"
+	"github.com/TencentBlueKing/bkunifylogbeat/task/input"
 )
 
 func makeTestTaskConfig(t *testing.T, dataID int, paths []string, extra map[string]interface{}) *cfg.TaskConfig {
@@ -1730,5 +1731,226 @@ func TestReliableStartupConcurrentRegistrarGCAndProtection(t *testing.T) {
 
 	t.Run("BoltDBSlowStartupAndReopenProtection", func(t *testing.T) {
 		runScenario(t, true)
+	})
+}
+
+func startSlowStoppingTaskForReloadTest(t *testing.T, initialDataID int, budget time.Duration) (mgr *Manager, mainCfg cfg.Config, confPath string, logPath string, unblockStop func()) {
+	t.Helper()
+	t.Cleanup(outputgse.SetActiveReliableForTest(true))
+	t.Cleanup(input.ResetFileOwnershipForTest)
+	t.Cleanup(input.SetStatePublisherForTest(func(beat.Event) {}))
+
+	confDir := t.TempDir()
+	logDir := t.TempDir()
+	logPath = filepath.Join(logDir, "reload.log")
+	require.NoError(t, os.WriteFile(logPath, []byte("line\n"), 0o600))
+
+	confPath = filepath.Join(confDir, "a.conf")
+	require.NoError(t, os.WriteFile(confPath, []byte(fmt.Sprintf(`local:
+  - dataid: %d
+    paths:
+      - %s
+`, initialDataID, logPath)), 0o600))
+
+	mainCfg = cfg.Config{
+		FileIdentifier: "inode",
+		SecConfigs:     []cfg.SecConfigItem{{Path: confDir, Pattern: "*.conf"}},
+	}
+	beatDone := make(chan struct{})
+	mgr, err := NewManager(mainCfg, beatDone)
+	require.NoError(t, err)
+	mgr.reloadBudget = budget
+
+	releaseStop := make(chan struct{})
+	var stopOnce, releaseOnce sync.Once
+	unblockStop = func() {
+		releaseOnce.Do(func() {
+			close(releaseStop)
+		})
+	}
+	mgr.stopTaskFunc = func(tk *task.Task) error {
+		if tk != nil && tk.Config != nil && tk.Config.DataID == initialDataID {
+			stopOnce.Do(func() {
+				<-releaseStop
+			})
+		}
+		return tk.Stop()
+	}
+
+	require.NoError(t, mgr.Start())
+	t.Cleanup(func() {
+		unblockStop()
+		_ = mgr.Stop()
+		close(beatDone)
+	})
+	return mgr, mainCfg, confPath, logPath, unblockStop
+}
+
+// TestReliableDeferredStoppingSurvivesSubsequentInvalidReload covers PR #157 comment:
+// when a valid reload enters ReloadDeferredStopping and a subsequent invalid config returns
+// ReloadRejected, the original pendingSnapshot must keep waitingForStop=true so exiting stopping
+// task still triggers the valid pending reload automatically.
+func TestReliableDeferredStoppingSurvivesSubsequentInvalidReload(t *testing.T) {
+	mgr, mainCfg, confA, logA, unblockStop := startSlowStoppingTaskForReloadTest(t, 7101, 80*time.Millisecond)
+
+	// 1. Valid replacement genuinely hits ReloadDeferredStopping because stopping 7101 exceeds reloadBudget.
+	require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
+  - dataid: 7102
+    paths:
+      - %s
+`, logA)), 0o600))
+	res1 := mgr.ReloadWithSource(mainCfg, "sigusr1")
+	assert.Equal(t, ReloadDeferredStopping, res1.Status)
+
+	func() {
+		mgr.reloadMu.Lock()
+		defer mgr.reloadMu.Unlock()
+		require.NotNil(t, mgr.pendingSnapshot)
+		assert.True(t, mgr.pendingSnapshot.waitingForStop)
+		mgr.tasksMu.RLock()
+		stoppingLen := len(mgr.stoppingTasks)
+		mgr.tasksMu.RUnlock()
+		assert.Equal(t, 1, stoppingLen)
+	}()
+
+	// 2. Subsequent invalid YAML returns ReloadRejected without clearing waitingForStop.
+	require.NoError(t, os.WriteFile(confA, []byte("local:\n  - dataid: [broken\n"), 0o600))
+	res2 := mgr.ReloadWithSource(mainCfg, "sigusr1")
+	assert.Equal(t, ReloadRejected, res2.Status)
+
+	func() {
+		mgr.reloadMu.Lock()
+		defer mgr.reloadMu.Unlock()
+		require.NotNil(t, mgr.pendingSnapshot)
+		assert.True(t, mgr.pendingSnapshot.waitingForStop)
+	}()
+
+	// 3. Release stopping 7101 so the real stopping goroutine finishes Stop() -> onStoppingTaskExited -> auto-applies 7102.
+	unblockStop()
+	require.Eventually(t, func() bool {
+		mgr.reloadMu.Lock()
+		defer mgr.reloadMu.Unlock()
+		if mgr.pendingSnapshot != nil {
+			return false
+		}
+		mgr.tasksMu.RLock()
+		defer mgr.tasksMu.RUnlock()
+		if len(mgr.stoppingTasks) != 0 || len(mgr.tasks) != 1 {
+			return false
+		}
+		for _, tk := range mgr.tasks {
+			return tk.Config != nil && tk.Config.DataID == 7102
+		}
+		return false
+	}, 5*time.Second, 20*time.Millisecond, "valid deferred reload 7102 must auto-apply after stopping task exits")
+}
+
+// TestReliableDelayedReloadFailureRollsBackOriginalTask covers PR #157 comment:
+// when replacing an active task exceeds reloadBudget and enters ReloadDeferredStopping,
+// a subsequent failure starting the new task (e.g. output_format: typo) during delayed apply
+// must still roll back the original task using replacedOldByNewID preserved on reloadSnapshot,
+// both on direct replay and after a superseding reload while stopping.
+func TestReliableDelayedReloadFailureRollsBackOriginalTask(t *testing.T) {
+	t.Run("DirectDelayedReplayRollsBack", func(t *testing.T) {
+		mgr, mainCfg, confA, logA, unblockStop := startSlowStoppingTaskForReloadTest(t, 7201, 80*time.Millisecond)
+
+		require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
+  - dataid: 7202
+    paths:
+      - %s
+    output_format: typo
+`, logA)), 0o600))
+
+		res := mgr.ReloadWithSource(mainCfg, "sigusr1")
+		assert.Equal(t, ReloadDeferredStopping, res.Status)
+
+		func() {
+			mgr.reloadMu.Lock()
+			defer mgr.reloadMu.Unlock()
+			require.NotNil(t, mgr.pendingSnapshot)
+			assert.True(t, mgr.pendingSnapshot.waitingForStop)
+			var mapped []int
+			for id, tc := range mgr.pendingSnapshot.tasks {
+				if tc.DataID == 7202 {
+					for _, oldCfg := range mgr.pendingSnapshot.replacedOldByNewID[id] {
+						mapped = append(mapped, oldCfg.DataID)
+					}
+				}
+			}
+			assert.Equal(t, []int{7201}, mapped, "reconcileSnapshotLocked must record 7202 -> [7201] in pendingSnapshot")
+		}()
+
+		unblockStop()
+		require.Eventually(t, func() bool {
+			lastRes := mgr.LastReloadResult()
+			if lastRes.Status != ReloadRejected || !strings.Contains(lastRes.Reason, "formatter is not exists") {
+				return false
+			}
+			mgr.tasksMu.RLock()
+			defer mgr.tasksMu.RUnlock()
+			if len(mgr.stoppingTasks) != 0 || len(mgr.tasks) != 1 {
+				return false
+			}
+			for _, tk := range mgr.tasks {
+				return tk.Config != nil && tk.Config.DataID == 7201
+			}
+			return false
+		}, 5*time.Second, 20*time.Millisecond, "delayed reload failure must roll back original task 7201")
+	})
+
+	t.Run("SupersededWhileStoppingRollsBack", func(t *testing.T) {
+		mgr, mainCfg, confA, logA, unblockStop := startSlowStoppingTaskForReloadTest(t, 7211, 80*time.Millisecond)
+
+		// First reload moves 7211 into stoppingTasks and records 7212 -> [7211].
+		require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
+  - dataid: 7212
+    paths:
+      - %s
+`, logA)), 0o600))
+		res1 := mgr.ReloadWithSource(mainCfg, "sigusr1")
+		assert.Equal(t, ReloadDeferredStopping, res1.Status)
+
+		// Second superseding reload while 7211 is still stopping replaces 7212 with failing 7213.
+		require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
+  - dataid: 7213
+    paths:
+      - %s
+    output_format: typo
+`, logA)), 0o600))
+		res2 := mgr.ReloadWithSource(mainCfg, "sigusr1")
+		assert.Equal(t, ReloadDeferredStopping, res2.Status)
+
+		func() {
+			mgr.reloadMu.Lock()
+			defer mgr.reloadMu.Unlock()
+			require.NotNil(t, mgr.pendingSnapshot)
+			assert.True(t, mgr.pendingSnapshot.waitingForStop)
+			var mapped []int
+			for id, tc := range mgr.pendingSnapshot.tasks {
+				if tc.DataID == 7213 {
+					for _, oldCfg := range mgr.pendingSnapshot.replacedOldByNewID[id] {
+						mapped = append(mapped, oldCfg.DataID)
+					}
+				}
+			}
+			assert.Equal(t, []int{7211}, mapped, "superseding reload must preserve original rollback target 7211 for 7213")
+		}()
+
+		unblockStop()
+		require.Eventually(t, func() bool {
+			lastRes := mgr.LastReloadResult()
+			if lastRes.Status != ReloadRejected || !strings.Contains(lastRes.Reason, "formatter is not exists") {
+				return false
+			}
+			mgr.tasksMu.RLock()
+			defer mgr.tasksMu.RUnlock()
+			if len(mgr.stoppingTasks) != 0 || len(mgr.tasks) != 1 {
+				return false
+			}
+			for _, tk := range mgr.tasks {
+				return tk.Config != nil && tk.Config.DataID == 7211
+			}
+			return false
+		}, 5*time.Second, 20*time.Millisecond, "superseding delayed reload failure must roll back original task 7211")
 	})
 }

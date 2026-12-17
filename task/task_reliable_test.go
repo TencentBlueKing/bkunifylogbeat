@@ -8,10 +8,14 @@
 package task
 
 import (
+	"bufio"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +24,7 @@ import (
 	outputgse "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/output/gse"
 	"github.com/elastic/beats/filebeat/input/file"
 	_ "github.com/elastic/beats/filebeat/input/log"
+	_ "github.com/elastic/beats/filebeat/input/redis"
 	"github.com/elastic/beats/filebeat/util"
 	"github.com/elastic/beats/libbeat/common"
 	commonfile "github.com/elastic/beats/libbeat/common/file"
@@ -27,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	cfg "github.com/TencentBlueKing/bkunifylogbeat/config"
+	_ "github.com/TencentBlueKing/bkunifylogbeat/config/input"
 	"github.com/TencentBlueKing/bkunifylogbeat/registrar"
 	"github.com/TencentBlueKing/bkunifylogbeat/task/filter"
 	"github.com/TencentBlueKing/bkunifylogbeat/task/formatter"
@@ -289,6 +295,147 @@ func TestFileOwnershipTableIsolation(t *testing.T) {
 
 	input.ReleaseTaskFileOwnership("task-a")
 	assert.True(t, input.ClaimFileOwnership("inode-1", "task-b"), "contender can claim after owner releases")
+}
+
+// TestReliableDualRedisTasksBothReachPublishExit covers the PR #157 review finding:
+// in reliable_mode=true, stateless inputs (such as multiple independent Redis slowlog tasks)
+// have zero file state ("0-0") and must not collide on FileOwnershipTable.
+func TestReliableDualRedisTasksBothReachPublishExit(t *testing.T) {
+	restoreReliable := outputgse.SetActiveReliableForTest(true)
+	defer restoreReliable()
+	input.ResetFileOwnershipForTest()
+	defer input.ResetFileOwnershipForTest()
+
+	startMockRedis := func(t *testing.T, tag string) string {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		var wg sync.WaitGroup
+		var connsMu sync.Mutex
+		var conns []net.Conn
+		var closed bool
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				connsMu.Lock()
+				if closed {
+					connsMu.Unlock()
+					_ = conn.Close()
+					continue
+				}
+				conns = append(conns, conn)
+				connsMu.Unlock()
+				wg.Add(1)
+				go func(c net.Conn) {
+					defer wg.Done()
+					defer c.Close()
+					r := bufio.NewReader(c)
+					for {
+						line, err := r.ReadString('\n')
+						if err != nil {
+							return
+						}
+						if !strings.HasPrefix(line, "*") {
+							continue
+						}
+						var nArgs int
+						if _, scanErr := fmt.Sscanf(strings.TrimSpace(line), "*%d", &nArgs); scanErr != nil {
+							return
+						}
+						args := make([]string, 0, nArgs)
+						for i := 0; i < nArgs; i++ {
+							hdr, err := r.ReadString('\n')
+							if err != nil {
+								return
+							}
+							var sz int
+							if _, scanErr := fmt.Sscanf(strings.TrimSpace(hdr), "$%d", &sz); scanErr != nil {
+								return
+							}
+							buf := make([]byte, sz+2)
+							if _, err := io.ReadFull(r, buf); err != nil {
+								return
+							}
+							args = append(args, strings.ToUpper(string(buf[:sz])))
+						}
+						if len(args) >= 2 && args[0] == "SLOWLOG" && args[1] == "GET" {
+							resp := fmt.Sprintf("*1\r\n*4\r\n:1\r\n:1700000000\r\n:5000\r\n*2\r\n$3\r\nSET\r\n$%d\r\n%s\r\n", len(tag), tag)
+							_, _ = c.Write([]byte(resp))
+						} else {
+							_, _ = c.Write([]byte("+OK\r\n"))
+						}
+					}
+				}(conn)
+			}
+		}()
+		t.Cleanup(func() {
+			_ = ln.Close()
+			connsMu.Lock()
+			closed = true
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			connsMu.Unlock()
+			wg.Wait()
+		})
+		return ln.Addr().String()
+	}
+
+	addr1 := startMockRedis(t, "redis-slowlog-alpha")
+	addr2 := startMockRedis(t, "redis-slowlog-beta")
+
+	var pubMu sync.Mutex
+	seenDataIDs := make(map[int]int)
+	restorePub := SetEventPublisherForTest(func(ev beat.Event) bool {
+		if ev.Fields == nil {
+			return true
+		}
+		if id, ok := ev.Fields["dataid"].(int); ok {
+			pubMu.Lock()
+			seenDataIDs[id]++
+			pubMu.Unlock()
+		}
+		return true
+	})
+	defer restorePub()
+
+	makeRedisCfg := func(dataID int, addr string) *cfg.TaskConfig {
+		rawCfg, err := common.NewConfigFrom(map[string]interface{}{
+			"type":           "redis",
+			"dataid":         dataID,
+			"hosts":          []string{addr},
+			"scan_frequency": "50ms",
+			"output_format":  "v2",
+			"package_count":  1,
+		})
+		require.NoError(t, err)
+		tc, err := cfg.NewTaskConfig(cfg.Config{FileIdentifier: "inode"}, rawCfg)
+		require.NoError(t, err)
+		return tc
+	}
+
+	beatDone := make(chan struct{})
+	defer close(beatDone)
+	t1, err := NewTask(makeRedisCfg(9101, addr1), beatDone, nil)
+	require.NoError(t, err)
+	defer func() { _ = t1.Stop() }()
+	t2, err := NewTask(makeRedisCfg(9102, addr2), beatDone, nil)
+	require.NoError(t, err)
+	defer func() { _ = t2.Stop() }()
+
+	t1.Start()
+	t2.Start()
+
+	require.Eventually(t, func() bool {
+		pubMu.Lock()
+		defer pubMu.Unlock()
+		return seenDataIDs[9101] > 0 && seenDataIDs[9102] > 0
+	}, 5*time.Second, 20*time.Millisecond, "both independent Redis tasks must reach publish exit")
 }
 
 func mustStat(t *testing.T, path string) os.FileInfo {

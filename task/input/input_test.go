@@ -191,3 +191,59 @@ func TestWatchCompletionReportsUnsupportedSource(t *testing.T) {
 		})
 	}
 }
+
+func TestReliableModeStatelessDualInputsNotBlockedByFileOwnership(t *testing.T) {
+	ResetFileOwnershipForTest()
+	defer ResetFileOwnershipForTest()
+
+	in1 := &Input{
+		Node:         base.NewEmptyNode("input-redis-1"),
+		reliableMode: true,
+		ownerTaskID:  "task-redis-1",
+	}
+	in2 := &Input{
+		Node:         base.NewEmptyNode("input-redis-2"),
+		reliableMode: true,
+		ownerTaskID:  "task-redis-2",
+	}
+
+	d1 := &util.Data{Event: beat.Event{Fields: beat.MapStr{"data": "slowlog-1"}}}
+	d2 := &util.Data{Event: beat.Event{Fields: beat.MapStr{"data": "slowlog-2"}}}
+	// Match Beats redis/harvester which sets an empty-identity state (Type: "redis", Finished: true),
+	// plus stdin-style state (Source: "-", zero FileStateOS).
+	d1.SetState(file.State{Type: "redis", Finished: true})
+	d2.SetState(file.State{Source: "-", FileIdentifier: file.IdentifierInode})
+	require.False(t, d1.HasState())
+	require.True(t, d2.HasState())
+	st1 := d1.GetState()
+	st2 := d2.GetState()
+	require.Equal(t, "0-0", st1.ID())
+	require.Equal(t, "0-0", st2.ID())
+
+	// Pre-fill unbuffered channels concurrently or consume from separate goroutines.
+	got := make(chan string, 2)
+	done1 := make(chan struct{})
+	done2 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		ev := <-in1.In
+		got <- ev.(*util.Data).Event.Fields["data"].(string)
+	}()
+	go func() {
+		defer close(done2)
+		ev := <-in2.In
+		got <- ev.(*util.Data).Event.Fields["data"].(string)
+	}()
+
+	assert.True(t, in1.OnEvent(d1), "first stateless input event must be accepted")
+	assert.True(t, in2.OnEvent(d2), "second stateless input event must NOT be rejected by 0-0 ownership conflict")
+
+	<-done1
+	<-done2
+	close(got)
+	var seen []string
+	for v := range got {
+		seen = append(seen, v)
+	}
+	assert.ElementsMatch(t, []string{"slowlog-1", "slowlog-2"}, seen)
+}

@@ -69,6 +69,8 @@ type Manager struct {
 	isTestMode func() bool
 	// startTaskFunc 仅供测试注入任务启动错误，生产路径为 nil。
 	startTaskFunc func(*cfg.TaskConfig, []file.State) error
+	// stopTaskFunc 仅供测试注入任务停止延迟或错误，生产路径为 nil。
+	stopTaskFunc func(*task.Task) error
 
 	// -T direct-read preview coordination. previewDone is created only after
 	// the single preview task has been validated and managed mode is enabled.
