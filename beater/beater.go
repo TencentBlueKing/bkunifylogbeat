@@ -52,6 +52,15 @@ import (
 
 var Registrar *registrar.Registrar
 
+var (
+	closePipeline         = beat.ClosePipeline
+	waitPublishDone       = gse.WaitPublishDone
+	reliableStage1Timeout = 3 * time.Second
+	reliableStage2Timeout = 3 * time.Second
+	reliableStage3Timeout = 3 * time.Second
+	reloadDebounceDelay   = 200 * time.Millisecond
+)
+
 const beatName = "bkunifylogbeat"
 
 // LogBeat  package cadvisor
@@ -162,12 +171,17 @@ func (bt *LogBeat) windowsReload() {
 // Run beater interface
 func (bt *LogBeat) Run() error {
 	logp.L.Infof("logbeat is running! Hit CTRL-C to stop it.")
+	ResetAckGate()
 
 	// load last states
 	var err error
 	Registrar, err = registrar.New(bt.config.Registry, bt.config.FileIdentifier)
 	if err != nil {
 		return err
+	}
+	if bt.manager != nil && !bt.manager.testMode() && gse.IsReliableMode() {
+		// 先于 Registrar.Start 注册保护回调，避免首轮 gcStates 无保护视图。
+		Registrar.SetProtectedStateChecker(bt.manager.ProtectedStateIDs)
 	}
 	err = Registrar.Start()
 	if err != nil {
@@ -184,6 +198,18 @@ func (bt *LogBeat) Run() error {
 	}
 	previewDone := bt.manager.PreviewDone()
 	previewInputDone := bt.manager.PreviewInputDone()
+	reliableActive := previewDone == nil && gse.IsReliableMode()
+	if reliableActive {
+		gse.RegisterBacklogChecker(NewBacklogChecker(
+			gse.RecoveryBacklogThresholdBytes(),
+			bt.manager.ActiveMatchedFiles,
+			nil,
+			nil,
+		))
+		gse.SetOnUnblocked(bt.manager.TriggerPendingReload)
+		defer gse.RegisterBacklogChecker(nil)
+		defer gse.SetOnUnblocked(nil)
+	}
 
 	// The fixed shutdown budget is shared by the normal completion path and the
 	// signal path. It starts on the first of: finite input completion, SIGTERM.
@@ -223,6 +249,19 @@ func (bt *LogBeat) Run() error {
 		go bt.windowsReload()
 	}
 
+	var stopRequestedCh <-chan struct{}
+	if reliableActive {
+		stopRequestedCh = beat.StopRequested
+	}
+
+	var reloadDebounceTimer *time.Timer
+	var reloadDebounceC <-chan time.Time
+	defer func() {
+		if reloadDebounceTimer != nil {
+			reloadDebounceTimer.Stop()
+		}
+	}()
+
 	reloadTicker := time.NewTicker(10 * time.Second)
 	diffTaskTicker := time.NewTicker(60 * time.Second)
 	defer diffTaskTicker.Stop()
@@ -230,19 +269,17 @@ func (bt *LogBeat) Run() error {
 	for {
 		select {
 		// 处理采集器框架发送的重加载配置信号
+		case <-reloadDebounceC:
+			reloadDebounceC = nil
+			if bt.isReload {
+				bt.isReload = false
+				bt.executeReload("sigusr1")
+			}
 		case <-reloadTicker.C:
 			if bt.isReload {
 				bt.isReload = false
-				config := beat.GetConfig()
-				if bt.config.CheckDiff {
-					config, err = GetRawConfig()
-					if err != nil {
-						logp.L.Error(err)
-					}
-				}
-				if config != nil {
-					bt.Reload(config)
-				}
+				reloadDebounceC = nil
+				bt.executeReload("reload_ticker")
 			}
 		// 处理采集器主配置是否变更，变更则发送重加载信号
 		case <-diffTaskTicker.C:
@@ -253,6 +290,18 @@ func (bt *LogBeat) Run() error {
 			}
 		case <-beat.ReloadChan:
 			bt.isReload = true
+			if reloadDebounceTimer == nil {
+				reloadDebounceTimer = time.NewTimer(reloadDebounceDelay)
+			} else {
+				if !reloadDebounceTimer.Stop() {
+					select {
+					case <-reloadDebounceTimer.C:
+					default:
+					}
+				}
+				reloadDebounceTimer.Reset(reloadDebounceDelay)
+			}
+			reloadDebounceC = reloadDebounceTimer.C
 		// 有限输入已完成、排空标记即将注入。输出背压可能让标记永远到不了
 		// Task，因此收尾预算必须从这一刻开始计时，而不是等预览完成信号。
 		case <-previewInputDone:
@@ -271,17 +320,64 @@ func (bt *LogBeat) Run() error {
 		// Sender cache has been flushed.
 		case <-previewDone:
 			return bt.finishPreview(bt.manager.PreviewErr(), previewBudget)
+		// 可靠模式收到优雅停机信号：执行有序四阶段停机（Stage 1–3 在 Run 内完成，Stage 4 由 main defer beat.Stop 收尾）。
+		case <-stopRequestedCh:
+			return bt.shutdownReliable()
 		// 处理采集器框架发送的结束采集器的信号（常由SIGINT引起），关闭采集器
 		case <-beat.Done:
 			if previewDone != nil {
 				previewBudget.start()
 				return bt.finishPreviewAfterSignal(previewBudget)
 			}
+			if gse.IsReliableMode() {
+				return bt.shutdownReliable()
+			}
 			bt.Stop()
 			return nil
 		}
 	}
-	logp.L.Info("Shutting down.")
+}
+
+func (bt *LogBeat) executeReload(source string) {
+	config := beat.GetConfig()
+	if bt.config.CheckDiff {
+		var err error
+		config, err = GetRawConfig()
+		if err != nil {
+			logp.L.Error(err)
+		}
+	}
+	if config != nil {
+		bt.reloadWithSource(config, source)
+	}
+}
+
+// shutdownReliable runs Stages 1–3 of the ordered shutdown sequence:
+// Stage 1 stops Task/Input production within budget and disconnects Task.Run.
+// Stage 2 closes pipeline workers/outputs and waits for in-flight Publish exits.
+// Stage 3 drains ACK callbacks and signals Registrar stopping (defer Registrar.Stop flushes BoltDB).
+func (bt *LogBeat) shutdownReliable() error {
+	logp.L.Infof("reliable shutdown started")
+	if !bt.stopManagerBounded(reliableStage1Timeout) {
+		logp.L.Errorf("reliable shutdown stage 1: manager did not stop within %s", reliableStage1Timeout)
+	}
+	bt.aborted.Store(true)
+	bt.closeDone()
+
+	stage2Start := time.Now()
+	if err := closePipeline(reliableStage2Timeout); err != nil {
+		logp.L.Errorf("reliable shutdown stage 2: close pipeline failed: %v", err)
+	}
+	rem2 := reliableStage2Timeout - time.Since(stage2Start)
+	if rem2 <= 0 {
+		rem2 = 200 * time.Millisecond
+	}
+	if err := waitPublishDone(rem2); err != nil {
+		logp.L.Errorf("reliable shutdown stage 2: wait publish done failed: %v", err)
+	}
+
+	BeginAckShutdown(reliableStage3Timeout)
+	logp.L.Infof("reliable shutdown stages 1-3 completed")
 	return nil
 }
 
@@ -495,6 +591,10 @@ func (bt *LogBeat) Close() error {
 
 // Reload beater interface
 func (bt *LogBeat) Reload(c *beat.Config) {
+	bt.reloadWithSource(c, "reload")
+}
+
+func (bt *LogBeat) reloadWithSource(c *beat.Config, source string) {
 	if bt.manager != nil && bt.manager.preview {
 		logp.L.Info("ignoring reload during managed preview")
 		return
@@ -503,8 +603,16 @@ func (bt *LogBeat) Reload(c *beat.Config) {
 	err := bt.ParseConfig(c)
 	if err != nil {
 		logp.L.Errorf("parse config error, %v", err)
+		if gse.IsReliableMode() {
+			managerReloadRejectedTotal.Add(1)
+			return
+		}
 	}
 
+	if gse.IsReliableMode() {
+		_ = bt.manager.ReloadWithSource(bt.config, source)
+		return
+	}
 	bt.manager.Reload(bt.config)
 }
 

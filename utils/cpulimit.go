@@ -26,16 +26,34 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/logp"
 	"github.com/shirou/gopsutil/process"
 )
 
+type cpuLimitSnapshot struct {
+	enabled bool
+	limiter *CPULimit
+}
+
 var (
-	IsEnableRateLimiter bool      // 是否开启速率限制
+	IsEnableRateLimiter bool      // 是否开启速率限制（保留向后兼容读取）
 	GlobalCpuLimiter    *CPULimit // CPU使用率限制
+
+	cpuLimitMu    sync.Mutex
+	cpuLimitState atomic.Pointer[cpuLimitSnapshot]
 )
+
+// GetResourceLimiter 原子读取当前生效的 CPU 限速配置快照，供采集协程无竞争读取。
+func GetResourceLimiter() (*CPULimit, bool) {
+	snap := cpuLimitState.Load()
+	if snap == nil || !snap.enabled || snap.limiter == nil {
+		return nil, false
+	}
+	return snap.limiter, true
+}
 
 const (
 	MaxCheckTimes = 10
@@ -47,7 +65,7 @@ type CPULimit struct {
 	checkTimes    int // check cpu usage in one second
 	checkInterval time.Duration
 
-	isAllowRun bool
+	isAllowRun atomic.Bool
 
 	closeOnce sync.Once
 	done      chan struct{}
@@ -64,9 +82,9 @@ func NewCPULimit(l, checkTimes int) *CPULimit {
 		checkTimes:    checkTimes,
 		checkInterval: time.Duration(float64(time.Second) / float64(checkTimes)),
 
-		isAllowRun: true,
-		done:       make(chan struct{}, 1),
+		done: make(chan struct{}, 1),
 	}
+	cpuLimit.isAllowRun.Store(true)
 	cpuLimit.Start()
 	return cpuLimit
 }
@@ -110,23 +128,21 @@ func (c *CPULimit) Start() {
 		for {
 			select {
 			case <-c.done:
-				c.isAllowRun = true
+				c.isAllowRun.Store(true)
 				return
 			case <-ticker.C:
 				now := time.Now()
 				curCpuTimes, _ := c.GetCpuTimes(p)
 				delta := now.Sub(lastCPUTime).Seconds()
 				deltaCPUTime := curCpuTimes.Total() - lastCPUTimes.Total()
-				if deltaCPUTime > timeToRunSeconds-tickInterval {
-					c.isAllowRun = false
-				} else {
-					c.isAllowRun = true
-				}
+				allow := deltaCPUTime <= timeToRunSeconds-tickInterval
+				c.isAllowRun.Store(allow)
 
 				tickCount++
 				if tickCount == c.checkTimes {
 					tickCount = 0
-					c.isAllowRun = true
+					allow = true
+					c.isAllowRun.Store(true)
 					lastCPUTimes = curCpuTimes
 					lastCPUTime = now
 				}
@@ -137,7 +153,7 @@ func (c *CPULimit) Start() {
 					"time allow run in seconds =>(%.2f), "+
 					"isAllowRun(%v)\n",
 					tickCount, deltaCPUTime/delta*100, deltaCPUTime,
-					delta, timeToRunSeconds, c.isAllowRun)
+					delta, timeToRunSeconds, allow)
 			}
 		}
 	}()
@@ -153,7 +169,7 @@ func (c *CPULimit) Stop() {
 
 // Allow : judge current
 func (c *CPULimit) Allow() bool {
-	return c.isAllowRun
+	return c.isAllowRun.Load()
 }
 
 // GetCheckInterval : get cpu check interval
@@ -165,6 +181,10 @@ func (c *CPULimit) GetCheckInterval() time.Duration {
 // maxCpuLimit: 最大CPU使用率限制
 // checkTimes: 资源限制的检查次数
 func SetResourceLimit(maxCpuLimit, checkTimes int) {
+	cpuLimitMu.Lock()
+	defer cpuLimitMu.Unlock()
+
+	prev := GlobalCpuLimiter
 	numCPU := runtime.NumCPU()
 	// 在docker富容器中 并且 开启了速率限制
 	if IsInDocker() {
@@ -173,8 +193,13 @@ func SetResourceLimit(maxCpuLimit, checkTimes int) {
 		)
 
 		if maxCpuLimit > 0 && maxCpuLimit <= numCPU*100 {
-			GlobalCpuLimiter = NewCPULimit(maxCpuLimit, checkTimes)
+			limiter := NewCPULimit(maxCpuLimit, checkTimes)
+			GlobalCpuLimiter = limiter
 			IsEnableRateLimiter = true
+			cpuLimitState.Store(&cpuLimitSnapshot{enabled: true, limiter: limiter})
+			if prev != nil {
+				prev.Stop()
+			}
 		} else {
 			logp.L.Infof("disable rate limit. because cpu limit config(%d) is not valid",
 				maxCpuLimit,
@@ -185,9 +210,11 @@ func SetResourceLimit(maxCpuLimit, checkTimes int) {
 			"cpu limit config(%d)",
 			numCPU, false, maxCpuLimit,
 		)
-		if GlobalCpuLimiter != nil {
-			GlobalCpuLimiter.Stop()
-		}
+		GlobalCpuLimiter = nil
 		IsEnableRateLimiter = false
+		cpuLimitState.Store(&cpuLimitSnapshot{enabled: false, limiter: nil})
+		if prev != nil {
+			prev.Stop()
+		}
 	}
 }

@@ -4,6 +4,7 @@ max_procs: {{ extra_vars.max_procs | default(1, true) }}
 {%- else %}
 max_procs: 1
 {%- endif %}
+# Note: modifying output.bkpipe_multi (reliable_mode / rate_limit) requires restarting the plugin process (SIGUSR1 reload only updates task configs).
 output.bkpipe_multi:
   endpoint: {{ plugin_path.endpoint }}
 {%- if nodeman is defined %}
@@ -12,6 +13,13 @@ output.bkpipe_multi:
   hostip: {{ cmdb_instance.host.bk_host_innerip }}
 {%- endif %}
   cloudid: {{ cmdb_instance.host.bk_cloud_id[0].id if cmdb_instance.host.bk_cloud_id is iterable and cmdb_instance.host.bk_cloud_id is not string else cmdb_instance.host.bk_cloud_id }}
+{%- if extra_vars is defined and (extra_vars.gse_reliable_mode | default(false) | lower) == "true" %}
+  reliable_mode: true
+  rate_limit:
+    recovery_bytes_per_sec: 10485760
+{%- else %}
+  reliable_mode: false
+{%- endif %}
 
 path.logs: {{ plugin_path.log_path }}
 path.data: {{ plugin_path.data_path }}

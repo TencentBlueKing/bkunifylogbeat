@@ -146,6 +146,17 @@ func (f *Filters) Run() {
 				continue
 			}
 			data := e.(*util.Data)
+			if base.IsStateOnlyEvent(data) {
+				for _, out := range f.GetOuts() {
+					select {
+					case <-f.End:
+						logp.L.Infof("node filter(%s) is done", f.ID)
+						return
+					case out <- data:
+					}
+				}
+				continue
+			}
 			if data.Event.HasTexts() {
 				f.batchFilter(data)
 			} else {
