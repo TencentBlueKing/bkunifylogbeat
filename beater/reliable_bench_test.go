@@ -221,6 +221,8 @@ output.bkpipe_multi:
 path.logs: %s
 path.data: %s
 path.pid: %s
+seccomp:
+  enabled: false
 processors:
   - drop_event:
       when:

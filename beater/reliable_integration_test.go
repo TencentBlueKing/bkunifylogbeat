@@ -1156,6 +1156,8 @@ output.bkpipe_multi:
 path.logs: %s
 path.data: %s
 path.pid: %s
+seccomp:
+  enabled: false
 processors:
   - drop_event:
       when:
@@ -1207,22 +1209,7 @@ bkunifylogbeat:
 	var childLogs bytes.Buffer
 	startChild := func() *exec.Cmd {
 		cmd := exec.Command(exePath, "-test.run=^TestKill9ChildHelper$", "-c", mainConf)
-		env := make([]string, 0, len(os.Environ())+2)
-		for _, entry := range os.Environ() {
-			if !strings.HasPrefix(entry, "GLIBC_TUNABLES=") {
-				env = append(env, entry)
-			}
-		}
-		// GitHub Actions Ubuntu runners can reject the rseq syscall for freshly
-		// execed child processes under their seccomp profile, causing glibc 2.35+
-		// to abort with "Fatal glibc error: rseq registration failed". Disable
-		// glibc rseq registration for the helper subprocess only.
-		tunables := "glibc.pthread.rseq=0"
-		if prev := os.Getenv("GLIBC_TUNABLES"); prev != "" && !strings.Contains(prev, "glibc.pthread.rseq=") {
-			tunables = prev + ":glibc.pthread.rseq=0"
-		}
-		env = append(env, "GLIBC_TUNABLES="+tunables, "BKUNIFYLOGBEAT_KILL9_HELPER=1")
-		cmd.Env = env
+		cmd.Env = append(os.Environ(), "BKUNIFYLOGBEAT_KILL9_HELPER=1")
 		cmd.Stdout = &syncWriter{mu: &childLogsMu, buf: &childLogs}
 		cmd.Stderr = &syncWriter{mu: &childLogsMu, buf: &childLogs}
 		require.NoError(t, cmd.Start())
