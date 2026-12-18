@@ -588,6 +588,7 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 				// 按本轮显式新旧替换关联回滚原任务，确认已退出且无活跃/退出冲突后再恢复（P1-02）。
 				for _, oldCfg := range replacedOldByNewID[id] {
 					if m.blockedByStoppingLocked(oldCfg) {
+						deferredByStopping = true
 						msg := fmt.Sprintf("rollback %s skipped: old task still stopping", oldCfg.ID)
 						logp.L.Errorf("[Reload] version=%d %s", snap.version, msg)
 						startErrors = append(startErrors, msg)
@@ -622,7 +623,7 @@ func (m *Manager) reconcileSnapshotLocked(snap *reloadSnapshot, startAt time.Tim
 
 	if len(startErrors) > 0 {
 		managerReloadRejectedTotal.Add(1)
-		snap.waitingForStop = false
+		snap.waitingForStop = deferredByStopping
 		m.pendingSnapshot = snap
 		managerReloadDeferred.Set(1)
 		res := ReloadResult{

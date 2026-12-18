@@ -1954,3 +1954,130 @@ func TestReliableDelayedReloadFailureRollsBackOriginalTask(t *testing.T) {
 		}, 5*time.Second, 20*time.Millisecond, "superseding delayed reload failure must roll back original task 7211")
 	})
 }
+
+// TestReliableSameBatchStartFailureStillStartsDeferredTask covers PR #157 comment:
+// in one reload batch, task A's new instance is deferred because its old instance is still
+// stopping, while new task B fails to start (output_format: typo). Reload must still return
+// ReloadRejected with B's error, keep waitingForStop=true, and auto-start A once the old
+// instance exits.
+func TestReliableSameBatchStartFailureStillStartsDeferredTask(t *testing.T) {
+	mgr, mainCfg, confA, logA, unblockStop := startSlowStoppingTaskForReloadTest(t, 7301, 80*time.Millisecond)
+
+	logB := filepath.Join(filepath.Dir(logA), "b.log")
+	require.NoError(t, os.WriteFile(logB, []byte("b-line\n"), 0o600))
+
+	confB := filepath.Join(filepath.Dir(confA), "b.conf")
+	require.NoError(t, os.WriteFile(confB, []byte(fmt.Sprintf(`local:
+  - dataid: 7303
+    paths:
+      - %s
+    output_format: typo
+`, logB)), 0o600))
+
+	// Task A (7302) shares logA path with stopping old instance 7301 -> deferred;
+	// Task B (7303) starts immediately in the same batch and fails in NewSender.
+	require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
+  - dataid: 7302
+    paths:
+      - %s
+`, logA)), 0o600))
+
+	res := mgr.ReloadWithSource(mainCfg, "sigusr1")
+	assert.Equal(t, ReloadRejected, res.Status)
+	assert.Contains(t, res.Reason, "formatter is not exists")
+
+	var expectedTaskID string
+	func() {
+		mgr.reloadMu.Lock()
+		defer mgr.reloadMu.Unlock()
+		require.NotNil(t, mgr.pendingSnapshot)
+		assert.True(t, mgr.pendingSnapshot.waitingForStop)
+		for id, tc := range mgr.pendingSnapshot.tasks {
+			if tc.DataID == 7302 {
+				expectedTaskID = id
+			}
+		}
+	}()
+	require.NotEmpty(t, expectedTaskID)
+
+	unblockStop()
+	require.Eventually(t, func() bool {
+		lastRes := mgr.LastReloadResult()
+		if lastRes.Status != ReloadRejected || !strings.Contains(lastRes.Reason, "formatter is not exists") {
+			return false
+		}
+		mgr.tasksMu.RLock()
+		defer mgr.tasksMu.RUnlock()
+		if len(mgr.stoppingTasks) != 0 || len(mgr.tasks) != 1 {
+			return false
+		}
+		tk, ok := mgr.tasks[expectedTaskID]
+		return ok && tk != nil && tk.Config != nil && tk.Config.DataID == 7302
+	}, 5*time.Second, 20*time.Millisecond, "deferred task A (7302) must auto-start with expected task ID while keeping B's ReloadRejected error")
+}
+
+// TestReliablePathChangeRollbackDeferredWhileOldStopping covers PR #157 comment:
+// when a replacement changes the path and fails to start (output_format: typo) while the old
+// instance is still stopping, rollback of the old task is skipped and deferred; once the old
+// instance exits, pending replay must roll back and restore the original task ID.
+func TestReliablePathChangeRollbackDeferredWhileOldStopping(t *testing.T) {
+	mgr, mainCfg, confA, logA, unblockStop := startSlowStoppingTaskForReloadTest(t, 7311, 80*time.Millisecond)
+
+	var origTaskID string
+	var origTaskConfigID string
+	func() {
+		mgr.tasksMu.RLock()
+		defer mgr.tasksMu.RUnlock()
+		require.Len(t, mgr.tasks, 1)
+		for id, tk := range mgr.tasks {
+			origTaskID = id
+			origTaskConfigID = tk.Config.ID
+		}
+	}()
+	require.NotEmpty(t, origTaskID)
+
+	logB := filepath.Join(filepath.Dir(logA), "b.log")
+	require.NoError(t, os.WriteFile(logB, []byte("b-line\n"), 0o600))
+
+	// Same config slot, changed path + dataid + typo formatter:
+	// new task is not blocked by path overlap, fails during startTask, and its rollback target
+	// (7311) is still stopping in the same slot so rollback must be deferred until 7311 exits.
+	require.NoError(t, os.WriteFile(confA, []byte(fmt.Sprintf(`local:
+  - dataid: 7312
+    paths:
+      - %s
+    output_format: typo
+`, logB)), 0o600))
+
+	res := mgr.ReloadWithSource(mainCfg, "sigusr1")
+	assert.Equal(t, ReloadRejected, res.Status)
+	assert.Contains(t, res.Reason, "formatter is not exists")
+	assert.Contains(t, res.Reason, "rollback")
+	assert.Contains(t, res.Reason, "old task still stopping")
+
+	func() {
+		mgr.reloadMu.Lock()
+		defer mgr.reloadMu.Unlock()
+		require.NotNil(t, mgr.pendingSnapshot)
+		assert.True(t, mgr.pendingSnapshot.waitingForStop)
+		mgr.tasksMu.RLock()
+		stoppingLen := len(mgr.stoppingTasks)
+		mgr.tasksMu.RUnlock()
+		assert.Equal(t, 1, stoppingLen)
+	}()
+
+	unblockStop()
+	require.Eventually(t, func() bool {
+		lastRes := mgr.LastReloadResult()
+		if lastRes.Status != ReloadRejected || !strings.Contains(lastRes.Reason, "formatter is not exists") {
+			return false
+		}
+		mgr.tasksMu.RLock()
+		defer mgr.tasksMu.RUnlock()
+		if len(mgr.stoppingTasks) != 0 || len(mgr.tasks) != 1 {
+			return false
+		}
+		tk, ok := mgr.tasks[origTaskID]
+		return ok && tk != nil && tk.Config != nil && tk.Config.DataID == 7311 && tk.Config.ID == origTaskConfigID
+	}, 5*time.Second, 20*time.Millisecond, "deferred rollback must restore original task 7311 after old instance exits")
+}
