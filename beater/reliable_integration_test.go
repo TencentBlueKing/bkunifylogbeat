@@ -248,8 +248,16 @@ func TestReliableBacklogChecker(t *testing.T) {
 
 	// Scenario 2: Same path rotated to brand-new inode; old state had Offset > fileSize on same Source -> must NOT reuse old offset.
 	oldRotatedState := realState
+	// Create the replacement file while the old file still exists so the filesystem
+	// cannot immediately recycle the removed inode (observed on Linux CI runners).
+	rotatedTmpPath := logPath + ".rotated"
+	require.NoError(t, os.WriteFile(rotatedTmpPath, payload, 0o600))
+	rotatedInfo, err := os.Stat(rotatedTmpPath)
+	require.NoError(t, err)
+	rotatedDiskState := file.NewState(rotatedInfo, rotatedTmpPath, "log", nil, file.IdentifierInode)
+	require.False(t, rotatedDiskState.FileStateOS.IsSame(realState.FileStateOS), "test precondition: replacement file must have a distinct inode")
 	require.NoError(t, os.Remove(logPath))
-	require.NoError(t, os.WriteFile(logPath, payload, 0o600))
+	require.NoError(t, os.Rename(rotatedTmpPath, logPath))
 	oldRotatedState.Offset = 5000 // > 500 bytes of new file; stale inode must be ignored
 	checker = NewBacklogChecker(
 		100,
@@ -1199,7 +1207,22 @@ bkunifylogbeat:
 	var childLogs bytes.Buffer
 	startChild := func() *exec.Cmd {
 		cmd := exec.Command(exePath, "-test.run=^TestKill9ChildHelper$", "-c", mainConf)
-		cmd.Env = append(os.Environ(), "BKUNIFYLOGBEAT_KILL9_HELPER=1")
+		env := make([]string, 0, len(os.Environ())+2)
+		for _, entry := range os.Environ() {
+			if !strings.HasPrefix(entry, "GLIBC_TUNABLES=") {
+				env = append(env, entry)
+			}
+		}
+		// GitHub Actions Ubuntu runners can reject the rseq syscall for freshly
+		// execed child processes under their seccomp profile, causing glibc 2.35+
+		// to abort with "Fatal glibc error: rseq registration failed". Disable
+		// glibc rseq registration for the helper subprocess only.
+		tunables := "glibc.pthread.rseq=0"
+		if prev := os.Getenv("GLIBC_TUNABLES"); prev != "" && !strings.Contains(prev, "glibc.pthread.rseq=") {
+			tunables = prev + ":glibc.pthread.rseq=0"
+		}
+		env = append(env, "GLIBC_TUNABLES="+tunables, "BKUNIFYLOGBEAT_KILL9_HELPER=1")
+		cmd.Env = env
 		cmd.Stdout = &syncWriter{mu: &childLogsMu, buf: &childLogs}
 		cmd.Stderr = &syncWriter{mu: &childLogsMu, buf: &childLogs}
 		require.NoError(t, cmd.Start())
