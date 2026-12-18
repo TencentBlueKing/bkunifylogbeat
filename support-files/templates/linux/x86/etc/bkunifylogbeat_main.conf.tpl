@@ -4,7 +4,7 @@ max_procs: {{ extra_vars.max_procs | default(1, true) }}
 {%- else %}
 max_procs: 1
 {%- endif %}
-# Note: modifying output.bkpipe_multi (reliable_mode / rate_limit / startup_wait_agent) requires restarting the plugin process (SIGUSR1 reload only updates task configs).
+# Note: modifying output.bkpipe_multi (reliable_mode / rate_limit) requires restarting the plugin process (SIGUSR1 reload only updates task configs).
 output.bkpipe_multi:
   endpoint: {{ plugin_path.endpoint }}
 {%- if nodeman is defined %}
@@ -13,51 +13,12 @@ output.bkpipe_multi:
   hostip: {{ cmdb_instance.host.bk_host_innerip }}
 {%- endif %}
   cloudid: {{ cmdb_instance.host.bk_cloud_id[0].id if cmdb_instance.host.bk_cloud_id is iterable and cmdb_instance.host.bk_cloud_id is not string else cmdb_instance.host.bk_cloud_id }}
-{%- if extra_vars is defined and extra_vars.gse_reliable_mode is defined %}
-  reliable_mode: {{ extra_vars.gse_reliable_mode | lower }}
+{%- if extra_vars is defined and (extra_vars.gse_reliable_mode | default(false) | lower) == "true" %}
+  reliable_mode: true
+  rate_limit:
+    recovery_bytes_per_sec: 10485760
 {%- else %}
   reliable_mode: false
-{%- endif %}
-{%- if extra_vars is defined and extra_vars.gse_startup_wait_agent is defined %}
-  startup_wait_agent: {{ extra_vars.gse_startup_wait_agent | lower }}
-{%- endif %}
-{%- if extra_vars is defined and extra_vars.gse_retrymaxinterval is defined %}
-  retrymaxinterval: "{{ extra_vars.gse_retrymaxinterval }}"
-{%- endif %}
-{%- if extra_vars is defined and extra_vars.gse_dialtimeout is defined %}
-  dialtimeout: "{{ extra_vars.gse_dialtimeout }}"
-{%- endif %}
-{%- if extra_vars is defined and (
-  (extra_vars.gse_bytes_per_sec is defined and extra_vars.gse_bytes_per_sec is not none) or
-  (extra_vars.gse_recovery_bytes_per_sec is defined and extra_vars.gse_recovery_bytes_per_sec is not none) or
-  (extra_vars.gse_burst_bytes is defined and extra_vars.gse_burst_bytes is not none) or
-  (extra_vars.gse_qps is defined and extra_vars.gse_qps is not none) or
-  (extra_vars.gse_recovery_exit_idle_window is defined and extra_vars.gse_recovery_exit_idle_window is not none) or
-  (extra_vars.gse_recovery_backlog_threshold_bytes is defined and extra_vars.gse_recovery_backlog_threshold_bytes is not none) or
-  (extra_vars.gse_recovery_max_duration is defined and extra_vars.gse_recovery_max_duration is not none)
-) %}
-  rate_limit:
-{%- if extra_vars.gse_bytes_per_sec is defined and extra_vars.gse_bytes_per_sec is not none %}
-    bytes_per_sec: {{ extra_vars.gse_bytes_per_sec }}
-{%- endif %}
-{%- if extra_vars.gse_recovery_bytes_per_sec is defined and extra_vars.gse_recovery_bytes_per_sec is not none %}
-    recovery_bytes_per_sec: {{ extra_vars.gse_recovery_bytes_per_sec }}
-{%- endif %}
-{%- if extra_vars.gse_burst_bytes is defined and extra_vars.gse_burst_bytes is not none %}
-    burst_bytes: {{ extra_vars.gse_burst_bytes }}
-{%- endif %}
-{%- if extra_vars.gse_qps is defined and extra_vars.gse_qps is not none %}
-    qps: {{ extra_vars.gse_qps }}
-{%- endif %}
-{%- if extra_vars.gse_recovery_exit_idle_window is defined and extra_vars.gse_recovery_exit_idle_window is not none %}
-    recovery_exit_idle_window: "{{ extra_vars.gse_recovery_exit_idle_window }}"
-{%- endif %}
-{%- if extra_vars.gse_recovery_backlog_threshold_bytes is defined and extra_vars.gse_recovery_backlog_threshold_bytes is not none %}
-    recovery_backlog_threshold_bytes: {{ extra_vars.gse_recovery_backlog_threshold_bytes }}
-{%- endif %}
-{%- if extra_vars.gse_recovery_max_duration is defined and extra_vars.gse_recovery_max_duration is not none %}
-    recovery_max_duration: "{{ extra_vars.gse_recovery_max_duration }}"
-{%- endif %}
 {%- endif %}
 
 path.logs: {{ plugin_path.log_path }}

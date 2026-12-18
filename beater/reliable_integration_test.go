@@ -497,6 +497,149 @@ func TestReliableValidateTasks(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "custom task output")
+
+	// Same fixed directory with mutually exclusive filename prefixes must NOT be rejected.
+	tAccessGlob := makeTestTaskConfig(t, 1007, []string{filepath.Join(payDir, "access*.log")}, nil)
+	tErrorGlob := makeTestTaskConfig(t, 1008, []string{filepath.Join(payDir, "error*.log")}, nil)
+	require.NoError(t, validateReliableTasks(cfg.Config{FileIdentifier: "inode"}, map[string]*cfg.TaskConfig{
+		tAccessGlob.ID: tAccessGlob,
+		tErrorGlob.ID:  tErrorGlob,
+	}))
+
+	// Prefix-related basename globs remain conservatively treated as overlapping.
+	tAccessErrGlob := makeTestTaskConfig(t, 1009, []string{filepath.Join(payDir, "access-error*.log")}, nil)
+	err = validateReliableTasks(cfg.Config{FileIdentifier: "inode"}, map[string]*cfg.TaskConfig{
+		tAccessGlob.ID:    tAccessGlob,
+		tAccessErrGlob.ID: tAccessErrGlob,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "overlapping")
+
+	// access*.log vs *.log (empty prefix before wildcard) must still be identified as overlapping.
+	tAllLogGlob := makeTestTaskConfig(t, 1010, []string{filepath.Join(payDir, "*.log")}, nil)
+	err = validateReliableTasks(cfg.Config{FileIdentifier: "inode"}, map[string]*cfg.TaskConfig{
+		tAccessGlob.ID: tAccessGlob,
+		tAllLogGlob.ID: tAllLogGlob,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "overlapping")
+}
+
+// TestReliableSameDirDisjointGlobsStartAndCollect covers PR #157 review comment:
+// two independent tasks matching access*.log and error*.log in the same directory must both
+// start and collect their respective new logs, while access*.log + *.log still fails validation.
+func TestReliableSameDirDisjointGlobsStartAndCollect(t *testing.T) {
+	t.Cleanup(outputgse.SetActiveReliableForTest(true))
+	t.Cleanup(input.ResetFileOwnershipForTest)
+	t.Cleanup(input.SetStatePublisherForTest(func(beat.Event) {}))
+
+	confDir := t.TempDir()
+	logDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(confDir, "access.conf"), []byte(fmt.Sprintf(`local:
+  - dataid: 6901
+    paths:
+      - %s
+    tail_files: false
+    scan_frequency: 50ms
+    backoff: 50ms
+    max_backoff: 100ms
+    package_count: 1
+`, filepath.Join(logDir, "access*.log"))), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(confDir, "error.conf"), []byte(fmt.Sprintf(`local:
+  - dataid: 6902
+    paths:
+      - %s
+    tail_files: false
+    scan_frequency: 50ms
+    backoff: 50ms
+    max_backoff: 100ms
+    package_count: 1
+`, filepath.Join(logDir, "error*.log"))), 0o600))
+
+	var capMu sync.Mutex
+	captured := make(map[int][]string)
+	t.Cleanup(task.SetEventPublisherForTest(func(ev beat.Event) bool {
+		if ev.Fields == nil {
+			return true
+		}
+		dataID := 0
+		if v, ok := ev.Fields["dataid"]; ok {
+			switch n := v.(type) {
+			case int:
+				dataID = n
+			case int64:
+				dataID = int(n)
+			}
+		}
+		capMu.Lock()
+		captured[dataID] = append(captured[dataID], fmt.Sprint(ev.Fields))
+		capMu.Unlock()
+		return true
+	}))
+
+	mainCfg := cfg.Config{
+		FileIdentifier: "inode",
+		SecConfigs:     []cfg.SecConfigItem{{Path: confDir, Pattern: "*.conf"}},
+	}
+	beatDone := make(chan struct{})
+	mgr, err := NewManager(mainCfg, beatDone)
+	require.NoError(t, err)
+	require.NoError(t, mgr.Start())
+	t.Cleanup(func() {
+		_ = mgr.Stop()
+		close(beatDone)
+	})
+	require.Len(t, mgr.tasks, 2, "both access*.log and error*.log tasks must start in reliable mode")
+
+	require.NoError(t, os.WriteFile(filepath.Join(logDir, "access-20261218.log"), []byte("access-hit-1\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(logDir, "error-20261218.log"), []byte("error-hit-1\n"), 0o600))
+
+	require.Eventually(t, func() bool {
+		capMu.Lock()
+		defer capMu.Unlock()
+		var gotAccess, gotError bool
+		for _, body := range captured[6901] {
+			if strings.Contains(body, "access-hit-1") {
+				gotAccess = true
+			}
+		}
+		for _, body := range captured[6902] {
+			if strings.Contains(body, "error-hit-1") {
+				gotError = true
+			}
+		}
+		return gotAccess && gotError
+	}, 10*time.Second, 20*time.Millisecond, "both access*.log and error*.log tasks must collect their respective logs")
+
+	capMu.Lock()
+	for _, body := range captured[6901] {
+		assert.NotContains(t, body, "error-hit-1", "access task must not collect error*.log")
+	}
+	for _, body := range captured[6902] {
+		assert.NotContains(t, body, "access-hit-1", "error task must not collect access*.log")
+	}
+	capMu.Unlock()
+
+	// Negative case: access*.log + *.log in the same directory must still be rejected.
+	badConfDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(badConfDir, "access.conf"), []byte(fmt.Sprintf(`local:
+  - dataid: 6903
+    paths:
+      - %s
+`, filepath.Join(logDir, "access*.log"))), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(badConfDir, "all.conf"), []byte(fmt.Sprintf(`local:
+  - dataid: 6904
+    paths:
+      - %s
+`, filepath.Join(logDir, "*.log"))), 0o600))
+	badMgr, err := NewManager(cfg.Config{
+		FileIdentifier: "inode",
+		SecConfigs:     []cfg.SecConfigItem{{Path: badConfDir, Pattern: "*.conf"}},
+	}, beatDone)
+	require.NoError(t, err)
+	err = badMgr.Start()
+	require.Error(t, err, "access*.log and *.log in the same directory must be rejected as overlapping")
+	assert.Contains(t, err.Error(), "overlapping")
 }
 
 func TestReliableReloadLifecycle(t *testing.T) {
@@ -743,13 +886,13 @@ func TestReliableEndToEndShutdownAndRecovery(t *testing.T) {
 	require.NoError(t, reg.Start())
 
 	outCfg, err := common.NewConfigFrom(map[string]interface{}{
-		"endpoint":                       sockPath,
-		"hostip":                         "127.0.0.1",
-		"cloudid":                        0,
-		"reliable_mode":                  true,
-		"startup_wait_agent":             true,
-		"dialtimeout":                    "500ms",
-		"retrymaxinterval":               "200ms",
+		"endpoint":           sockPath,
+		"hostip":             "127.0.0.1",
+		"cloudid":            0,
+		"reliable_mode":      true,
+		"startup_wait_agent": true,
+		"dialtimeout":        "500ms",
+		"retrymaxinterval":   "200ms",
 		"rate_limit": map[string]interface{}{
 			"bytes_per_sec":                    0,
 			"recovery_bytes_per_sec":           1048576,
@@ -1498,18 +1641,69 @@ func TestReliableRateLimitConfigAndTemplateSemantics(t *testing.T) {
 	require.NoError(t, lim.Wait(nil, 524288, nil, nil))
 	assert.Less(t, time.Since(startBurst), 100*time.Millisecond, "omitted burst_bytes should auto-derive full 1s burst from recovery rate")
 
-	// 4. Templates must not clobber explicit 0 via `default(..., true)` and project.yaml must default rate/burst to 0.
+	// 4. Templates/project.yaml must keep lean reliable mode switch with 10 MiB/s recovery rate limit.
+	// Enabled template config: reliable_mode=true + rate_limit.recovery_bytes_per_sec=10485760.
+	enabledCfg := &outputgse.Config{
+		ReliableMode: true,
+		RateLimit:    bkcommon.RateLimitConfig{RecoveryBytesPerSec: 10485760},
+	}
+	require.NoError(t, enabledCfg.Validate())
+	normEnabled, err := bkcommon.ValidateAndNormalizeRateLimit(0, enabledCfg.RateLimit)
+	require.NoError(t, err)
+	assert.Equal(t, int64(10485760), normEnabled.RecoveryBytesPerSec)
+	assert.Equal(t, int64(0), normEnabled.BytesPerSec)
+	assert.Equal(t, int64(0), normEnabled.BurstBytes, "omitted burst_bytes uses libgse auto-derivation")
+	assert.Equal(t, 30*time.Second, normEnabled.RecoveryExitIdleWindow)
+	assert.Equal(t, int64(10*1024*1024), normEnabled.RecoveryBacklogThresholdBytes)
+	assert.Equal(t, 10*time.Minute, normEnabled.RecoveryMaxDuration)
+	assert.True(t, normEnabled.Enabled())
+
+	// Disabled template config omits rate_limit entirely and stays valid.
+	disabledCfg := &outputgse.Config{ReliableMode: false}
+	require.NoError(t, disabledCfg.Validate())
+	// Residual non-zero rate_limit with reliable_mode=false must be rejected.
+	require.Error(t, (&outputgse.Config{
+		ReliableMode: false,
+		RateLimit:    bkcommon.RateLimitConfig{RecoveryBytesPerSec: 10485760},
+	}).Validate())
+
+	removedProjectVars := []string{
+		"gse_startup_wait_agent",
+		"gse_retrymaxinterval",
+		"gse_dialtimeout",
+		"gse_bytes_per_sec",
+		"gse_recovery_bytes_per_sec",
+		"gse_burst_bytes",
+		"gse_qps",
+		"gse_recovery_exit_idle_window",
+		"gse_recovery_backlog_threshold_bytes",
+		"gse_recovery_max_duration",
+	}
 	for _, plat := range []string{"linux/x86_64", "linux/aarch64", "linux/x86", "windows/x86_64", "windows/x86", "aix/powerpc"} {
 		tplBytes, err := os.ReadFile(filepath.Join("..", "support-files", "templates", plat, "etc", "bkunifylogbeat_main.conf.tpl"))
 		require.NoError(t, err)
 		tplStr := string(tplBytes)
-		assert.NotContains(t, tplStr, "default(2097152, true)", "template %s must preserve explicit 0", plat)
-		assert.Contains(t, tplStr, "extra_vars.gse_recovery_bytes_per_sec is not none", "template %s must guard optional fields cleanly", plat)
+		assert.NotContains(t, tplStr, "default(2097152, true)", "template %s must not retain old default override", plat)
+		assert.Contains(t, tplStr, `(extra_vars.gse_reliable_mode | default(false) | lower) == "true"`, "template %s must use simplified reliable_mode switch", plat)
+		assert.Contains(t, tplStr, "  reliable_mode: true\n  rate_limit:\n    recovery_bytes_per_sec: 10485760", "template %s must enable 10 MiB/s recovery rate limit when reliable_mode=true", plat)
+		assert.Contains(t, tplStr, "{%- else %}\n  reliable_mode: false\n{%- endif %}", "template %s must omit rate_limit when reliable_mode is disabled/default", plat)
+		ifIdx := strings.Index(tplStr, `(extra_vars.gse_reliable_mode | default(false) | lower) == "true"`)
+		elseIdx := strings.Index(tplStr[ifIdx:], "{%- else %}")
+		assert.Greater(t, elseIdx, 0)
+		trueBranch := tplStr[ifIdx : ifIdx+elseIdx]
+		assert.Contains(t, trueBranch, "rate_limit:")
+		assert.NotContains(t, tplStr, "gse_bytes_per_sec", "template %s must not keep removed optional rate fields", plat)
+		assert.NotContains(t, tplStr, "gse_startup_wait_agent", "template %s must not keep removed startup_wait_agent field", plat)
 
 		projBytes, err := os.ReadFile(filepath.Join("..", "support-files", "templates", plat, "project.yaml"))
 		require.NoError(t, err)
 		projStr := string(projBytes)
 		assert.NotContains(t, projStr, "default: 2097152", "project.yaml %s must keep V5 default 0", plat)
+		assert.Contains(t, projStr, "gse_reliable_mode:", "project.yaml %s must expose gse_reliable_mode", plat)
+		assert.Contains(t, projStr, "修改需重启生效", "project.yaml %s must preserve restart note", plat)
+		for _, removed := range removedProjectVars {
+			assert.NotContains(t, projStr, removed+":", "project.yaml %s must not expose removed variable %s", plat, removed)
+		}
 	}
 }
 

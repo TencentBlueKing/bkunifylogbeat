@@ -5,7 +5,7 @@ go 1.24.0
 toolchain go1.24.11
 
 require (
-	github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse v1.12.1
+	github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse v1.13.0
 	github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils v0.4.0-rc.1
 	github.com/bytedance/sonic v1.15.0
 	github.com/cespare/xxhash/v2 v2.2.0

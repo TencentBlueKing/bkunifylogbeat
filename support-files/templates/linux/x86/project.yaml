@@ -43,46 +43,6 @@ config_templates:
               title: "GseReliableMode(启用 GSE 断连背压与写后 ACK 可靠模式，修改需重启生效)"
               type: boolean
               default: false
-            gse_startup_wait_agent:
-              title: "GseStartupWaitAgent(启动期等待 GSE Agent 就绪)"
-              type: boolean
-              default: true
-            gse_retrymaxinterval:
-              title: "GseRetryMaxInterval(GSE 重连最大退避间隔)"
-              type: string
-              default: "30s"
-            gse_dialtimeout:
-              title: "GseDialTimeout(GSE 建连超时)"
-              type: string
-              default: "5s"
-            gse_bytes_per_sec:
-              title: "GseBytesPerSec(平时常驻限速 bytes/s，0 表示不限速)"
-              type: number
-              default: 0
-            gse_recovery_bytes_per_sec:
-              title: "GseRecoveryBytesPerSec(恢复与带积压冷启动临时限速 bytes/s，0 表示不限速)"
-              type: number
-              default: 0
-            gse_burst_bytes:
-              title: "GseBurstBytes(限速突发桶容量 bytes，0 表示按生效速率自动推导)"
-              type: number
-              default: 0
-            gse_qps:
-              title: "GseQPS(每秒最大控制/数据包数，0 表示不限制)"
-              type: number
-              default: 0
-            gse_recovery_exit_idle_window:
-              title: "GseRecoveryExitIdleWindow(恢复限速最短保护窗)"
-              type: string
-              default: "30s"
-            gse_recovery_backlog_threshold_bytes:
-              title: "GseRecoveryBacklogThresholdBytes(恢复解限磁盘低积压阈值 bytes)"
-              type: number
-              default: 10485760
-            gse_recovery_max_duration:
-              title: "GseRecoveryMaxDuration(单轮恢复限速最大兜底时长)"
-              type: string
-              default: "10m"
   - plugin_version: "*"
     name: bkunifylogbeat.conf
     version: 1

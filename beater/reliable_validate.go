@@ -210,12 +210,40 @@ func patternsMayOverlap(p1, p2 string) bool {
 	case g1 && !g2:
 		return concreteMatchesGlob(c2, c1)
 	default:
+		if disjointSameFixedDirGlobs(c1, c2) {
+			return false
+		}
 		// Both contain globs: conservatively treat globs with overlapping static
 		// directory prefixes as potentially intersecting.
 		d1 := globStaticDir(c1)
 		d2 := globStaticDir(c2)
 		return d1 == d2 || isSubPath(d1, d2) || isSubPath(d2, d1)
 	}
+}
+
+// disjointSameFixedDirGlobs reports whether two glob patterns share the exact same
+// non-glob directory and have non-empty, mutually non-prefix literal basename prefixes
+// (e.g. access*.log vs error*.log). Such patterns cannot match the same file name.
+func disjointSameFixedDirGlobs(p1, p2 string) bool {
+	d1 := filepath.Dir(p1)
+	d2 := filepath.Dir(p2)
+	if d1 != d2 || hasGlobMeta(d1) || hasGlobMeta(d2) {
+		return false
+	}
+	pre1 := literalPrefixBeforeGlob(filepath.Base(p1))
+	pre2 := literalPrefixBeforeGlob(filepath.Base(p2))
+	if pre1 == "" || pre2 == "" {
+		return false
+	}
+	return !strings.HasPrefix(pre1, pre2) && !strings.HasPrefix(pre2, pre1)
+}
+
+func literalPrefixBeforeGlob(name string) string {
+	idx := strings.IndexAny(name, "*?[")
+	if idx < 0 {
+		return name
+	}
+	return name[:idx]
 }
 
 func hasGlobMeta(path string) bool {

@@ -41,8 +41,8 @@ github.com/StackExchange/wmi v1.2.1 h1:VIkavFPXSjcnS+O8yTq7NI32k0R5Aj+v39y29VYDO
 github.com/StackExchange/wmi v1.2.1/go.mod h1:rcmrprowKIVzvc+NUiLncP2uuArMWLCbu9SBzvHz7e8=
 github.com/TencentBlueKing/beats v7.1.62-bk+incompatible h1:u0xpzU0J/P1FExEEiwzjbqFvKeHC0HwVxfzLht5vTKE=
 github.com/TencentBlueKing/beats v7.1.62-bk+incompatible/go.mod h1:ZMsX71rXxEo52YtXTamkUBNY4BmgxFY1NSZL1l1dNts=
-github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse v1.12.1 h1:miMkRx1BJ0pDPrxNq/b62hblhlqTUMEFiCAbs7ZTatw=
-github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse v1.12.1/go.mod h1:FqRlSEp6hYUPVEm0wGRnSoWsQYOVJNGisspHw3pUbzM=
+github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse v1.13.0 h1:leHmKgsVH+HW2t6C/NFGHKEXUlO3xdjNE1x1rlwAYMI=
+github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse v1.13.0/go.mod h1:/WCmgEW8+ZqrJuiBk/XMqNYuL3C7F/JHA9t80wAs0/0=
 github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils v0.4.0-rc.1 h1:Qat0qQx29h1sLUKWHugSzJevrHU6z3wNKLrCl4Be/IA=
 github.com/TencentBlueKing/bkmonitor-datalink/pkg/utils v0.4.0-rc.1/go.mod h1:GHkb8EqJzcFHsZ4i2nI+ZNFvxv0oRbMsI/0me0Djstg=
 github.com/andrewkroh/sys v0.0.0-20151128191922-287798fe3e43 h1:WFwa9pqou0Nb4DdfBOyaBTH0GqLE74Qwdf61E7ITHwQ=
