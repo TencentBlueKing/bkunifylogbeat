@@ -26,11 +26,13 @@ import (
 	"flag"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/beat"
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/logp"
 	bkmonitoring "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/monitoring"
+	outputgse "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/output/gse"
 	filebeatinput "github.com/elastic/beats/filebeat/input"
 	"github.com/elastic/beats/filebeat/input/file"
 	"github.com/elastic/beats/libbeat/monitoring"
@@ -67,6 +69,8 @@ type Manager struct {
 	isTestMode func() bool
 	// startTaskFunc 仅供测试注入任务启动错误，生产路径为 nil。
 	startTaskFunc func(*cfg.TaskConfig, []file.State) error
+	// stopTaskFunc 仅供测试注入任务停止延迟或错误，生产路径为 nil。
+	stopTaskFunc func(*task.Task) error
 
 	// -T direct-read preview coordination. previewDone is created only after
 	// the single preview task has been validated and managed mode is enabled.
@@ -99,6 +103,19 @@ type Manager struct {
 	adaptiveScanConfig       cfg.AdaptiveScanConfig
 	adaptiveScanMu           sync.Mutex
 	setAdaptiveScanHooksFunc func(filebeatinput.AdaptiveScanHooks)
+
+	// 可靠模式版本化 Reload 单一协调器状态与停止中任务追踪。
+	reloadMu         sync.Mutex
+	tasksMu          sync.RWMutex
+	reloadVersion    atomic.Uint64
+	pendingSnapshot  *reloadSnapshot
+	stoppingTasks    map[string]*stoppingTask
+	isReliableMode   func() bool
+	isOutputBlocked  func() bool
+	reloadBudget     time.Duration
+	started          atomic.Bool
+	stopped          atomic.Bool
+	lastReloadResult ReloadResult
 }
 
 // testModeEnabled 通过 libgse 注册的 -T 标志判断当前是否为预览模式。
@@ -114,9 +131,13 @@ func NewManager(config cfg.Config, beatDone chan struct{}) (*Manager, error) {
 		config:                   config,
 		beatDone:                 beatDone,
 		tasks:                    make(map[string]*task.Task),
+		stoppingTasks:            make(map[string]*stoppingTask),
 		setAdaptiveScanHooksFunc: filebeatinput.SetAdaptiveScanHooks,
 		isTestMode:               testModeEnabled,
 		enableManagedPreview:     beat.EnableManagedPreview,
+		isReliableMode:           outputgse.IsReliableMode,
+		isOutputBlocked:          outputgse.IsBlocked,
+		reloadBudget:             defaultReliableReloadBudget,
 	}
 
 	return m, nil
@@ -133,14 +154,27 @@ func (m *Manager) Start() error {
 	}
 
 	// Task
-	lastStates := registrar.ResetStates(Registrar.GetStates())
+	var lastStates []file.State
+	if Registrar != nil {
+		lastStates = registrar.ResetStates(Registrar.GetStates())
+	}
 	var tasks map[string]*cfg.TaskConfig
-	if m.testMode() && hasEnabledDirectReadIntent(m.config) {
+	reliable := m.isReliableMode != nil && m.isReliableMode()
+	switch {
+	case m.testMode() && hasEnabledDirectReadIntent(m.config):
 		tasks, err = cfg.GetTasksStrict(m.config)
 		if err != nil {
 			return fmt.Errorf("loading preview tasks: %w", err)
 		}
-	} else {
+	case reliable && !m.testMode():
+		tasks, err = cfg.GetTasksStrict(m.config)
+		if err != nil {
+			return fmt.Errorf("loading reliable tasks: %w", err)
+		}
+		if err = validateReliableTasks(m.config, tasks); err != nil {
+			return err
+		}
+	default:
 		tasks = cfg.GetTasks(m.config)
 	}
 	if m.testMode() && len(tasks) == 0 {
@@ -157,9 +191,9 @@ func (m *Manager) Start() error {
 		err = startTask(taskConfig, lastStates)
 		if err != nil {
 			logp.L.Errorf("error creating task, taskID=>%s, err=>%v", taskID, err)
-			// -T 预览必须把无效任务配置暴露给入口，由入口非零退出；
-			// 普通模式保留既有的逐任务容错语义。
-			if m.isTestMode != nil && m.isTestMode() {
+			// -T 预览与可靠模式必须把无效任务配置暴露给入口，由入口非零退出；
+			// 普通非可靠模式保留既有的逐任务容错语义。
+			if (m.isTestMode != nil && m.isTestMode()) || reliable {
 				return fmt.Errorf("failed to start task %s: %w", taskID, err)
 			}
 			continue
@@ -167,15 +201,28 @@ func (m *Manager) Start() error {
 		taskStarted.Add(1)
 	}
 
+	m.started.Store(true)
 	return nil
 }
 
 // Stop Close manager when program quit
 func (m *Manager) Stop() error {
 	m.stopOnce.Do(func() {
+		m.stopped.Store(true)
 		// 先卸载 hooks，再停止 Task，避免 Runner 退出期间继续调用即将销毁的控制器。
 		_ = m.configureAdaptiveScan(cfg.AdaptiveScanConfig{Enabled: false})
+
+		m.reloadMu.Lock()
+		m.tasksMu.RLock()
+		active := make([]*task.Task, 0, len(m.tasks))
 		for _, t := range m.tasks {
+			active = append(active, t)
+		}
+		m.tasksMu.RUnlock()
+		m.pendingSnapshot = nil
+		m.reloadMu.Unlock()
+
+		for _, t := range active {
 			t.Stop()
 			m.wg.Done()
 		}
@@ -189,6 +236,10 @@ func (m *Manager) Stop() error {
 func (m *Manager) Reload(config cfg.Config) {
 	if m.preview {
 		logp.L.Info("ignoring reload during managed preview")
+		return
+	}
+	if m.isReliableMode != nil && m.isReliableMode() {
+		_ = m.ReloadWithSource(config, "reload")
 		return
 	}
 	logp.L.Infof("[Reload]update config, current tasks=>%d", len(m.tasks))
@@ -206,9 +257,11 @@ func (m *Manager) Reload(config cfg.Config) {
 	addTasks := make(map[string]*cfg.TaskConfig)
 
 	//step 1: 生成原来的任务清单
+	m.tasksMu.RLock()
 	for taskID, taskInst := range m.tasks {
 		removeTasks[taskID] = taskInst.Config
 	}
+	m.tasksMu.RUnlock()
 
 	//step 2: 根据新配置找出有变动的任务列表
 	for taskID, taskConfig := range newTasks {
@@ -271,7 +324,9 @@ func (m *Manager) Reload(config cfg.Config) {
 	}
 
 	//step 5: 重设beats配置
+	m.tasksMu.Lock()
 	m.config = config
+	m.tasksMu.Unlock()
 }
 
 // configureAdaptiveScan 以完整 hooks bundle 为单位替换自适应扫描控制器。
@@ -328,7 +383,10 @@ func (m *Manager) configureAdaptiveScan(config cfg.AdaptiveScanConfig) error {
 
 // startTask 启动任务，调用filebeat.runner开始进行日志采集
 func (m *Manager) startTask(config *cfg.TaskConfig, lastStates []file.State) error {
-	if _, ok := m.tasks[config.ID]; ok {
+	m.tasksMu.RLock()
+	_, exists := m.tasks[config.ID]
+	m.tasksMu.RUnlock()
+	if exists {
 		return fmt.Errorf("task with same ID already exists: %s", config.ID)
 	}
 	if err := m.validateDirectTask(config); err != nil {
@@ -347,36 +405,51 @@ func (m *Manager) startTask(config *cfg.TaskConfig, lastStates []file.State) err
 	}
 	taskInst.Start()
 
+	m.tasksMu.Lock()
+	if _, dup := m.tasks[config.ID]; dup {
+		m.tasksMu.Unlock()
+		_ = taskInst.Stop()
+		return fmt.Errorf("task with same ID already exists: %s", config.ID)
+	}
 	m.wg.Add(1)
 	m.tasks[config.ID] = taskInst
 	taskActive.Add(1)
+	m.tasksMu.Unlock()
 	return nil
 }
 
 // removeTask 移除任务，停止filebeat.runner
 func (m *Manager) removeTask(taskID string) error {
-	var err error
-	if _, ok := m.tasks[taskID]; !ok {
+	m.tasksMu.RLock()
+	taskInst, ok := m.tasks[taskID]
+	m.tasksMu.RUnlock()
+	if !ok {
 		return fmt.Errorf("task is not exists, taskID=>%s", taskID)
 	}
-	err = m.tasks[taskID].Stop()
+	err := taskInst.Stop()
 	if err != nil {
 		taskError.Add(1)
 		return err
 	}
-	m.wg.Done()
-	delete(m.tasks, taskID)
-	taskActive.Sub(1)
+	m.tasksMu.Lock()
+	if cur, ok := m.tasks[taskID]; ok && cur == taskInst {
+		delete(m.tasks, taskID)
+		m.wg.Done()
+		taskActive.Sub(1)
+	}
+	m.tasksMu.Unlock()
 	return nil
 }
 
 // reloadTask 任务重载
 func (m *Manager) reloadTask(taskID string) error {
-	var err error
-	if _, ok := m.tasks[taskID]; !ok {
+	m.tasksMu.RLock()
+	taskInst, ok := m.tasks[taskID]
+	m.tasksMu.RUnlock()
+	if !ok {
 		return fmt.Errorf("task is not exists, taskID=>%s", taskID)
 	}
-	err = m.tasks[taskID].Reload()
+	err := taskInst.Reload()
 	if err != nil {
 		taskError.Add(1)
 		return err

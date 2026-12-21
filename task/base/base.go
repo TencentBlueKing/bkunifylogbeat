@@ -28,6 +28,7 @@ import (
 
 	"github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/logp"
 	bkmonitoring "github.com/TencentBlueKing/bkmonitor-datalink/pkg/libgse/monitoring"
+	"github.com/elastic/beats/filebeat/util"
 	"github.com/elastic/beats/libbeat/monitoring"
 )
 
@@ -53,6 +54,12 @@ type NodeI interface {
 type DrainMarker struct {
 	TaskID string
 	Err    error
+}
+
+// IsStateOnlyEvent reports whether data is an in-stream cursor/progress update
+// without log payload fields or batch text lines.
+func IsStateOnlyEvent(data *util.Data) bool {
+	return data != nil && data.Event.Fields == nil && !data.Event.HasTexts()
 }
 
 type Node struct {

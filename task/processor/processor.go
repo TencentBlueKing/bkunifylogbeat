@@ -163,6 +163,17 @@ func (p *Processors) Run() {
 				continue
 			}
 			data := e.(*util.Data)
+			if base.IsStateOnlyEvent(data) {
+				for _, out := range p.GetOuts() {
+					select {
+					case <-p.End:
+						logp.L.Infof("node processor(%s) is done", p.ID)
+						return
+					case out <- data:
+					}
+				}
+				continue
+			}
 			taskData := p.process(data)
 			if taskData != nil {
 				for _, out := range p.GetOuts() {

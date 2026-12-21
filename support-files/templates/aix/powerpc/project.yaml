@@ -39,6 +39,10 @@ config_templates:
               title: "AdaptiveScanEnabled(启用自适应文件扫描周期)"
               type: boolean
               default: false
+            gse_reliable_mode:
+              title: "GseReliableMode(启用 GSE 断连背压与写后 ACK 可靠模式，修改需重启生效)"
+              type: boolean
+              default: false
   - plugin_version: "*"
     name: bkunifylogbeat.conf
     version: 1
